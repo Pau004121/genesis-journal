@@ -679,6 +679,36 @@ test('saving and editing dated partials navigates to the last realized close mon
   assert.equal(edited.body.trade.date, '2026-11-28'); assert.equal(edited.body.profile.balance, 108);
 });
 
+test('funded unfinished positions keep realized cash, suppress return claims and preserve review privacy in analytics', async t => {
+  const f = await fixture(t); const profile = await f.profile('alice', {starting_balance: 100});
+  const deposit = await f.request('/api/cash-flows', {user: 'alice', payload: {date: '2026-01-02', time: '09:00', type: 'deposit',
+    amount: 50, notes: 'PRIVATE FLOW NOTE', revision: profile.revision}});
+  assert.equal(deposit.status, 201, JSON.stringify(deposit.body));
+  const partial = await f.request('/api/trades', {user: 'alice', payload: f.actual({status: 'partial', remaining_percent: 50,
+    session: 'london', setup_tags: ['Breakout'], review: {entry_reason: 'PRIVATE REVIEW ENTRY', plan_followed: 'partly'}})});
+  assert.equal(partial.status, 201); assert.equal(partial.body.profile.balance, 155.4);
+  const withdrawal = await f.request('/api/cash-flows', {user: 'alice', payload: {date: '2026-01-20', time: '09:00', type: 'withdrawal',
+    amount: 10, notes: 'PRIVATE WITHDRAWAL NOTE', revision: partial.body.profile.revision}});
+  assert.equal(withdrawal.status, 201);
+  const owner = await f.request('/api/profile?handle=alice&month=2026-01', {user: 'alice'});
+  assert.equal(owner.body.profile.balance, 145.4); assert.equal(owner.body.summary.net_profit, 5.4);
+  assert.equal(owner.body.summary.closed_net_profit, 0); assert.equal(owner.body.summary.total_trades, 0);
+  assert.equal(owner.body.summary.return_pct, null); assert.equal(owner.body.summary.wins, 0);
+  for (const dimension of ['sessions', 'instruments', 'setups']) for (const group of owner.body.analytics[dimension]) assert.equal(group.return_pct, null);
+  assert.deepEqual(owner.body.equity.map(point => point.value), [100, 150, 155.4, 145.4]);
+  assert.deepEqual(owner.body.performance_equity.map(point => point.value), [100, 105.4]);
+  const publicView = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.deepEqual(publicView.body.cash_flows, []); assert.ok(publicView.body.cash_events.every(event => event.kind === 'trade'));
+  assert.deepEqual(publicView.body.equity, publicView.body.performance_equity);
+  assert.equal(JSON.stringify(publicView.body).includes('PRIVATE'), false); assert.equal(JSON.stringify(publicView.body).includes(deposit.body.cash_flow.id), false);
+  const reopened = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: partial.body.trade.id, status: 'open', remaining_percent: 100}});
+  assert.equal(reopened.body.trade.actual_pnl_input, 5.4); assert.equal(reopened.body.trade.outcome, null); assert.equal(reopened.body.profile.balance, 145.4);
+  const closed = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: partial.body.trade.id, status: 'closed', remaining_percent: 0, actual_pnl: 8.6}});
+  assert.equal(closed.body.profile.balance, 148.6); assert.equal(closed.body.trade.review.entry_reason, 'PRIVATE REVIEW ENTRY');
+  const final = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(final.body.summary.total_trades, 1); assert.equal(final.body.summary.wins, 1); assert.equal(final.body.summary.closed_net_profit, 8.6);
+});
+
 test('editing/deleting a prior trade recomputes every subsequent cash risk', async t => {
   const f = await fixture(t);
   await f.profile('alice');
@@ -879,6 +909,8 @@ test('session migration preserves existing trades and defaults legacy and omitte
   // this test intentionally delays the trade-session column migration.
   const authIndex = migrationFiles.findIndex(name => name === '0003_password_auth.sql');
   if (authIndex >= 0) await DB.exec(migrations[authIndex]);
+  const featuresIndex = migrationFiles.findIndex(name => name === '0007_journal_features.sql');
+  if (featuresIndex >= 0) await DB.exec(migrations[featuresIndex]);
   const actorCookie = await testSession(DB, 'alice');
   const stamp = '2026-01-01T00:00:00Z';
   await DB.prepare(`INSERT INTO profiles (id,owner_id,handle,display_name,starting_balance,risk_percent,created_at,updated_at)
@@ -887,7 +919,7 @@ test('session migration preserves existing trades and defaults legacy and omitte
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`).bind('legacy-trade', 'legacy-profile', '2026-01-10', '12:00', 'EURUSD', 'long', 2, 1, 'win', stamp, stamp).run();
   const getDetail = () => handleApi(new Request(`${ORIGIN}/api/profile?handle=alice&month=2026-01`, {headers: {cookie: actorCookie}}), {DB});
   const before = await (await getDetail()).json();
-  for (let index = 2; index < migrations.length; index++) if (index !== authIndex) await DB.exec(migrations[index]);
+  for (let index = 2; index < migrations.length; index++) if (index !== authIndex && index !== featuresIndex) await DB.exec(migrations[index]);
   const after = await (await getDetail()).json();
   assert.equal(after.trades[0].session, 'unspecified');
   assert.deepEqual(after.summary, before.summary);

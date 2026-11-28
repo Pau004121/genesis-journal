@@ -286,3 +286,39 @@ test('drawdown percentages follow realized close-event peaks rather than complet
   assert.equal(result.summary.max_drawdown, 11); assert.equal(result.summary.max_drawdown_pct, 1);
   assert.equal(result.final_balance, 1289); assert.equal(result.trades.length, 2);
 });
+
+test('unrealized open metadata has no cash event and unfinished profits do not enter closed outcome statistics', () => {
+  const rows = [{id: 'open', date: '2026-01-01', time: '09:00', status: 'open', remaining_percent: 100,
+    setup_tags: ['Breakout', ' breakout '], actual_planned_rr_input: 2},
+  actual('partial', '2026-01-02', 5.4, {status: 'partial', remaining_percent: 40}),
+  actual('closed', '2026-01-03', -2)];
+  const ledger = replayTrades({starting_balance: 100}, rows);
+  assert.equal(ledger.trades.find(row => row.id === 'open').pnl, null);
+  assert.equal(ledger.close_events.length, 2); assert.equal(ledger.final_balance, 103.4);
+  assert.deepEqual(ledger.trades.find(row => row.id === 'open').setup_tags, ['Breakout']);
+  assert.equal(ledger.summary.net_profit, 3.4); assert.equal(ledger.summary.closed_net_profit, -2);
+  assert.equal(ledger.summary.total_trades, 1); assert.equal(ledger.summary.realized_trade_count, 2);
+  assert.equal(ledger.summary.wins, 0); assert.equal(ledger.summary.losses, 1); assert.equal(ledger.summary.profit_factor, 0);
+  assert.equal(ledger.summary.expectancy, -2); assert.deepEqual(ledger.summary.status_counts, {open: 1, partial: 1, closed: 1});
+  assert.equal(ledger.summary.total_r, null);
+});
+
+test('funding changes cash sizing while trading performance, drawdown and return claims stay separate', () => {
+  const ledger = replayTrades({starting_balance: 100}, [actual('a', '2026-01-10', 5.4, {status: 'partial', remaining_percent: 50})],
+    [{id: 'deposit', date: '2026-01-02', time: '09:00', type: 'deposit', amount: 50},
+      {id: 'withdrawal', date: '2026-01-20', time: '09:00', type: 'withdrawal', amount: 10}]);
+  assert.equal(ledger.final_balance, 145.4); assert.equal(ledger.summary.net_profit, 5.4); assert.equal(ledger.summary.return_pct, null);
+  assert.equal(ledger.summary.max_drawdown, 0); assert.equal(ledger.summary.total_trades, 0);
+  assert.deepEqual(ledger.cash_events.map(event => event.balance_after), [150, 155.4, 145.4]);
+  assert.deepEqual(ledger.cash_events.map(event => event.performance_after), [100, 105.4, 105.4]);
+  assert.equal(ledger.cash_flow_summary.net_funding, 40); assert.equal(ledger.close_events.length, 1);
+});
+
+test('replaying an unfinished legacy parent preserves realized sizing without requiring a closed outcome badge', () => {
+  const first = replayTrades({starting_balance: 100}, [trade('a', '2026-01-01', 'win', {status: 'partial', remaining_percent: 40})]);
+  assert.equal(first.trades[0].outcome, null); assert.equal(first.trades[0].realized_outcome, 'win');
+  const {risk_outcome: _privateSimulationValue, ...publicParent} = first.trades[0];
+  const second = replayTrades({starting_balance: 100}, [publicParent]);
+  assert.equal(second.final_balance, 102); assert.equal(second.summary.net_profit, 2); assert.equal(second.summary.total_trades, 0);
+  assert.deepEqual(second.equity, first.equity);
+});

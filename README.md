@@ -1,6 +1,6 @@
 # Genesis Journal
 
-A shared HTML trading journal with a dark green dashboard, monthly calendar, actual-P&L balances, partial closes, TP and Fib tags, public profiles, and chart screenshots.
+A shared HTML trading journal with a dark green dashboard, actual-P&L balances, monthly calendar, dated partial closes, position statuses, setup analytics, private reviews, cash flows, public profiles, and chart screenshots.
 
 **Live site:** https://genesis-journal-pau.vercel.app
 
@@ -48,15 +48,33 @@ TP statistics count every explicitly recorded numbered target once per parent tr
 
 The target breakdown shows partial P&L only when close amounts were recorded. A single total with a TP tag does not invent an allocation to that target. Other close / SL amounts can include a residual loss on a trade that also hit a TP. The optional Fib field is a text note, not an automatic price calculation.
 
+Mark a position **Open**, **Partial**, or **Closed** and record the position percentage still remaining. A position with no realized result does not become a breakeven trade. Recorded partial profit or loss updates cash on its close dates; win/loss statistics use closed trades. The open-positions view keeps unfinished trades visible.
+
+Add up to ten setup tags to a trade, then compare recorded results by setup, session, or instrument in **Analytics**. A trade may carry several setup tags, so setup totals can overlap. Private reviews record the entry reason, whether you followed the plan, mistakes, and lessons. Reviews and notes are visible only to you.
+
 Historical entries retain their calculations. Older partial rows without their own date or time inherit the parent trade's clock. A parent's rows at the same clock settle together, so the app does not invent a sequence or drawdown. Opening a historical calculated trade in the edit form shows its current P&L; saving that form records its result as actual P&L. The profile has no default risk setting.
 
 Backtest studio supports SMA crossover and RSI mean reversion on clearly labelled synthetic samples or an OHLC CSV. Its strategy risk-percentage setting and calculated results are separate from actual-P&L journal entries. Signals use completed candles and fill at the following open. Stops take priority when a bar touches both stop and target. Backtests are research results and do not modify your personal journal.
+
+## Import closed trade results
+
+Choose **Import CSV** in your own journal, select a UTF-8 CSV, check the column mapping, then preview before importing. Supported inputs include TradingView strategy trade lists and compatible closed-position history exports. This is a trade-result importer; the backtest studio's price CSV serves a separate purpose. TradingView exports each report tab separately, so use its [trade-list export](https://www.tradingview.com/support/solutions/43000613680-how-to-export-strategy-data/), rather than a performance-summary CSV. Account-history columns [vary by broker](https://www.tradingview.com/support/solutions/43000786138-what-is-the-account-manager/).
+
+Map the close date or date/time and net dollar P&L. Map the instrument and direction, or choose explicit defaults when they are missing. An entry/exit Type column excludes entry rows so the same result is not counted twice. Reliable Trade # or Position ID columns combine closes into one parent; Order IDs identify individual closes. Inspect this grouping in the preview. No risk, R, fill prices, or TP stages are inferred.
+
+Ambiguous dates such as `03/04/2026` require your MDY or DMY choice. Exported wall-clock times are retained at minute precision; timezone suffixes are not converted. Missing times use midnight with a warning. Amounts must be net USD results; fees are not deducted again and other currencies are not converted.
+
+The importer accepts comma, tab, or semicolon delimiters and quoted cells, up to 512 KB, 1,000 data rows, and 500 parent trades per file. A parent can contain up to 50 closes. Reimported identities are skipped, never silently updated; existing manual entries are not automatically matched to CSV rows. A group identity includes its first close time; changed first-close times or reused IDs require care. Correct an existing imported trade in the journal rather than importing a changed version of it.
+
+## Deposits and withdrawals
+
+Use **Cash flow** to record dated deposits or withdrawals separately from trade results. They change account cash and can affect the size of later historical percentage-risk entries. They do not count as trading profit, wins, losses, or trading drawdown. Trading-performance equity excludes funding; account cash includes it. Funding records, their notes, and their CSV export are private to the account owner.
 
 ## Resetting
 
 **Reset form** clears unsaved fields and attachments on a new trade. When editing, **Revert changes** reloads that saved trade; it does not erase your journal.
 
-**Reset journal** removes all saved trades and their image attachments from your own journal. Your account, profile, visibility, and starting balance stay in place, and the balance returns to that starting amount. Review the displayed counts and type `RESET` to confirm. If another tab changes the journal before you confirm, reopen the dialog to review the latest version.
+**Reset journal** removes all saved trades, cash flows, and trade image attachments from your own journal. Your account, profile, visibility, and starting balance stay in place, and the balance returns to that starting amount. Review the displayed counts and type `RESET` to confirm. If another tab changes the journal before you confirm, reopen the dialog to review the latest version.
 
 ## Source and hosting
 
@@ -97,6 +115,9 @@ Production identity comes only from a verified server-side password session. For
 - `worker/auth.js`: password hashing, session cookies, rate limits, and one-use recovery.
 - `worker/domain.js`: decimal accounting, chronological replay, and statistics.
 - `worker/backtest.js`: research strategies, sample prices, and CSV parsing.
+- `worker/csv-import.js`: bounded trade-result CSV parsing and column mapping.
+- `worker/cash-flows.js`: owner-only deposits, withdrawals, and funding CSV.
+- `worker/analytics.js`: session, instrument, and setup comparisons.
 - `drizzle/`: schema-only database migrations.
 - `scripts/build.mjs`: bundles HTML assets and Worker for hosting.
 - `scripts/dev.mjs`: loopback-only development server.
