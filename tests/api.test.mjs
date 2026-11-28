@@ -79,6 +79,8 @@ async function fixture(t) {
     planned_rr: 2, risk_percent: 1, outcome: 'win', notes: 'Private trading note', ...changes});
   const actual = (changes = {}) => ({date: '2026-01-10', time: '12:00', symbol: 'EURUSD', side: 'long',
     actual_pnl: 5.40, notes: 'Private actual-result note', ...changes});
+  const partial = (changes = {}) => ({date: '2026-01-10', time: '12:00', symbol: 'EURUSD', side: 'long',
+    partial_closes: [{tp_hit: 1, pnl: 5.40}, {tp_hit: 2, pnl: 3.20}], notes: 'Private partial-result note', ...changes});
   async function upload(user, tradeId, {data = PNG, type = 'image/png', name = 'chart.png', is_public, headers, env} = {}) {
     const form = new FormData();
     form.set('trade_id', tradeId);
@@ -89,7 +91,7 @@ async function fixture(t) {
   async function image(id, user, bucket = BUCKET) {
     return handleApi(new Request(`${ORIGIN}/api/images/${id}`, {headers: user ? {cookie: await cookie(user)} : {}}), {DB, BUCKET: bucket});
   }
-  return {DB, BUCKET, request, profile, trade, actual, upload, image, cookie};
+  return {DB, BUCKET, request, profile, trade, actual, partial, upload, image, cookie};
 }
 
 test('profiles use password sessions, expose no user IDs/email, and require sign-in to write', async t => {
@@ -446,6 +448,142 @@ test('actual-PnL migration preserves existing percentage and cash ledgers withou
   assert.deepEqual(after.trades.map(trade => [trade.id, trade.risk_amount, trade.pnl]), [['percent', 200, 400], ['cash', 300, -300]]);
   assert.ok(after.trades.every(trade => trade.actual_pnl_input === null && trade.tp_hit === null && trade.fib_target === null));
   assert.equal(after.profile.balance, 10100); assert.equal(after.summary.tp_recorded_count, 0);
+});
+
+test('multiple partial TP closes save one authoritative trade with distinct target and allocation statistics', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100}); await f.profile('bob');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.partial({tp_hit: 99})});
+  assert.equal(added.status, 201, JSON.stringify(added.body));
+  assert.equal(added.body.profile.balance, 108.6); assert.equal(added.body.trade.pnl, 8.6);
+  assert.deepEqual(added.body.trade.tp_hits, [1, 2]); assert.equal(added.body.trade.tp_hit, 2);
+  assert.equal(added.body.trade.r_multiple, null); assert.equal('partial_closes_json' in added.body.trade, false);
+  const conflict = await f.request('/api/trades', {user: 'alice', payload: f.partial({actual_pnl: 9})});
+  assert.equal(conflict.status, 400); assert.match(conflict.body.error, /must match the sum/);
+  const detail = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(detail.body.trades.length, 1); assert.equal(detail.body.summary.wins, 1);
+  assert.equal(detail.body.daily[0].trades, 1); assert.equal(detail.body.daily[0].pnl, 8.6);
+  assert.deepEqual(detail.body.summary.tp_hit_counts, {'1': 1, '2': 1}); assert.equal(detail.body.summary.tp_recorded_count, 1);
+  assert.deepEqual(detail.body.summary.tp_partial_pnl, {'1': 5.4, '2': 3.2});
+  assert.deepEqual(detail.body.summary.tp_partial_count, {'1': 1, '2': 1});
+  assert.equal(detail.body.trades[0].notes, undefined);
+  assert.equal((await f.request('/api/trades/update', {user: 'bob', payload: {trade_id: added.body.trade.id, partial_closes: [{tp_hit: 1, pnl: 999}]}})).status, 404);
+  const csv = await f.request('/api/trades.csv?handle=alice&month=2026-01');
+  assert.ok(csv.body.includes('partial_closes,tp_hits'));
+  assert.ok(csv.body.includes('"[{""tp_hit"":1,""pnl"":5.4},{""tp_hit"":2,""pnl"":3.2}]"'));
+  assert.ok(csv.body.includes('"[1,2]"'));
+});
+
+test('partial inputs round each close, validate limits, and derive losses or breakeven from the net', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  const closes = [{tp_hit: 1, pnl: 0.105}, {tp_hit: 2, pnl: 0.105}];
+  const rounded = await f.request('/api/trades', {user: 'alice', payload: f.partial({partial_closes: closes, actual_pnl: 0.22})});
+  assert.equal(rounded.status, 201); assert.equal(rounded.body.trade.pnl, 0.22);
+  assert.deepEqual(rounded.body.trade.partial_closes.map(row => row.pnl), [0.11, 0.11]);
+  const conflict = await f.request('/api/trades', {user: 'alice', payload: f.partial({partial_closes: closes, actual_pnl: 0.21})});
+  assert.equal(conflict.status, 400);
+  const badRows = [null, {}, '[]', Array(51).fill({tp_hit: 1, pnl: 0}), [null], [{tp_hit: 1, pnl: null}],
+    [{tp_hit: 1, pnl: true}], [{tp_hit: 1, pnl: '0x10'}], [{tp_hit: -1, pnl: 1}], [{tp_hit: 1.5, pnl: 1}],
+    [{tp_hit: 1001, pnl: 1}], [{tp_hit: 1, pnl: 'Infinity'}]];
+  for (const partial_closes of badRows) {
+    const result = await f.request('/api/trades', {user: 'alice', payload: f.partial({partial_closes})});
+    assert.equal(result.status, 400, JSON.stringify(result.body));
+  }
+  const fifty = await f.request('/api/trades', {user: 'alice', payload: f.partial({partial_closes: Array(50).fill({tp_hit: null, pnl: 0})})});
+  assert.equal(fifty.status, 201); assert.equal(fifty.body.trade.outcome, 'breakeven');
+  const stopLoss = await f.request('/api/trades', {user: 'alice', payload: f.partial({date: '2026-01-11',
+    partial_closes: [{tp_hit: 1, pnl: 2}, {tp_hit: 0, pnl: -5}], outcome: 'win'})});
+  assert.equal(stopLoss.status, 201); assert.equal(stopLoss.body.trade.pnl, -3); assert.equal(stopLoss.body.trade.outcome, 'loss');
+  assert.deepEqual(stopLoss.body.trade.tp_hits, [1]);
+  assert.equal(stopLoss.body.profile.balance, 97.22);
+});
+
+test('partial edits preserve rows, reject stale totals, replace allocations, and clear into a single total', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  const first = await f.request('/api/trades', {user: 'alice', payload: f.partial({date: '2026-01-20'})});
+  await f.request('/api/trades', {user: 'alice', payload: f.actual({date: '2026-02-01', actual_pnl: -2})});
+  const backdated = await f.request('/api/trades', {user: 'alice', payload: f.partial({date: '2026-01-01',
+    partial_closes: [{tp_hit: 3, pnl: 1}, {tp_hit: null, pnl: -0.5}]})});
+  assert.equal(backdated.body.profile.balance, 107.1);
+  const note = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id, notes: 'Partial fills retained'}});
+  assert.deepEqual(note.body.trade.partial_closes, first.body.trade.partial_closes); assert.equal(note.body.trade.pnl, 8.6);
+  const staleTotal = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id, actual_pnl: 9}});
+  assert.equal(staleTotal.status, 400);
+  const staleRevision = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id,
+    revision: first.body.profile.revision, partial_closes: [{tp_hit: 1, pnl: 2}]}});
+  assert.equal(staleRevision.status, 409);
+  const replaced = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id,
+    partial_closes: [{tp_hit: 1, pnl: 2}, {tp_hit: 1, pnl: 1}, {tp_hit: 0, pnl: -1}]}});
+  assert.equal(replaced.status, 200); assert.equal(replaced.body.trade.pnl, 2); assert.equal(replaced.body.profile.balance, 100.5);
+  assert.deepEqual(replaced.body.trade.tp_hits, [1]);
+  const cleared = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id, partial_closes: []}});
+  assert.equal(cleared.status, 200); assert.equal(cleared.body.trade.actual_pnl_input, 2);
+  assert.deepEqual(cleared.body.trade.partial_closes, []);
+  const changed = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id,
+    partial_closes: [], actual_pnl: -3, tp_hit: null}});
+  assert.equal(changed.body.trade.pnl, -3); assert.equal(changed.body.profile.balance, 95.5);
+  const deleted = await f.request('/api/trades/delete', {user: 'alice', payload: {trade_id: backdated.body.trade.id}});
+  assert.equal(deleted.body.profile.balance, 95);
+  const february = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.deepEqual(february.body.equity.map(point => point.value), [97, 95]);
+  assert.deepEqual(february.body.summary.tp_partial_pnl, {});
+});
+
+test('clearing an absent breakdown preserves legacy percentage and cash modes', async t => {
+  const f = await fixture(t); await f.profile('alice'); await f.profile('bob');
+  const percent = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const clearedPercent = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: percent.body.trade.id,
+    partial_closes: [], notes: 'No partials existed'}});
+  assert.equal(clearedPercent.body.trade.actual_pnl_input, null); assert.equal(clearedPercent.body.trade.risk_percent, 1);
+  const changedBalance = await f.request('/api/profile', {user: 'alice', payload: {starting_balance: 20000}});
+  assert.equal(changedBalance.body.profile.balance, 20400);
+  const cash = await f.request('/api/trades', {user: 'bob', payload: f.trade({risk_amount: 300})});
+  const clearedCash = await f.request('/api/trades/update', {user: 'bob', payload: {trade_id: cash.body.trade.id, partial_closes: []}});
+  assert.equal(clearedCash.body.trade.actual_pnl_input, null); assert.equal(clearedCash.body.trade.risk_amount_input, 300);
+  assert.equal(clearedCash.body.trade.r_multiple, 2);
+});
+
+test('partial closes persist after reopening the SQLite journal without unrounded or duplicate totals', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'genesis-partials-')); const databasePath = join(directory, 'journal.db');
+  let DB = new D1Database(databasePath);
+  t.after(async () => { DB.close(); await rm(directory, {recursive: true, force: true}); });
+  for (const migration of migrations) await DB.exec(migration);
+  const actorCookie = await testSession(DB, 'alice');
+  const request = async (path, payload) => {
+    const response = await handleApi(new Request(ORIGIN + path, {method: payload === undefined ? 'GET' : 'POST',
+      headers: {cookie: actorCookie, origin: ORIGIN, 'content-type': 'application/json'}, body: payload === undefined ? undefined : JSON.stringify(payload)}), {DB});
+    return {status: response.status, body: await response.json()};
+  };
+  await request('/api/profile', {handle: 'alice', display_name: 'Alice', starting_balance: 100});
+  const added = await request('/api/trades', {date: '2026-01-01', side: 'long',
+    partial_closes: [{tp_hit: 1, pnl: 0.105}, {tp_hit: 2, pnl: 0.105}]});
+  assert.equal(added.status, 201, JSON.stringify(added.body));
+  DB.close(); DB = new D1Database(databasePath);
+  const restored = await request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(restored.body.profile.balance, 100.22);
+  assert.deepEqual(restored.body.trades[0].partial_closes, [{tp_hit: 1, pnl: 0.11}, {tp_hit: 2, pnl: 0.11}]);
+  assert.deepEqual(restored.body.trades[0].tp_hits, [1, 2]);
+  const raw = await DB.prepare('SELECT partial_closes_json,actual_pnl_input FROM trades WHERE id = ?').bind(added.body.trade.id).first();
+  assert.equal(raw.actual_pnl_input, 0.22); assert.deepEqual(JSON.parse(raw.partial_closes_json).map(row => row.pnl), [0.11, 0.11]);
+});
+
+test('partial-close migration leaves all prior accounting modes and tag-only allocations unchanged', async t => {
+  const DB = new D1Database(':memory:'); t.after(() => DB.close());
+  const partialIndex = migrationFiles.indexOf('0006_partial_closes.sql'); assert.ok(partialIndex >= 0);
+  for (let index = 0; index < migrations.length; index++) if (index !== partialIndex) await DB.exec(migrations[index]);
+  const actorCookie = await testSession(DB, 'alice'); const stamp = '2026-01-01T00:00:00Z';
+  await DB.prepare(`INSERT INTO profiles (id,owner_id,handle,display_name,starting_balance,risk_percent,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?)`).bind('legacy-profile', 'alice', 'alice', 'Alice', 10000, 1, stamp, stamp).run();
+  const sql = `INSERT INTO trades (id,profile_id,date,time,symbol,side,planned_rr,risk_percent,risk_amount_input,actual_pnl_input,tp_hit,outcome,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+  await DB.prepare(sql).bind('percent', 'legacy-profile', '2026-01-10', '12:00', 'EURUSD', 'long', 2, 1, null, null, 1, 'win', stamp, stamp).run();
+  await DB.prepare(sql).bind('cash', 'legacy-profile', '2026-01-11', '12:00', 'EURUSD', 'long', 2, 1, 100, null, 2, 'loss', stamp, stamp).run();
+  await DB.prepare(sql).bind('actual', 'legacy-profile', '2026-01-12', '12:00', 'EURUSD', 'long', 1, 1, null, 5.4, 4, 'win', stamp, stamp).run();
+  const detail = async () => (await handleApi(new Request(`${ORIGIN}/api/profile?handle=alice&month=2026-01`, {headers: {cookie: actorCookie}}), {DB})).json();
+  const before = await detail(); await DB.exec(migrations[partialIndex]); const after = await detail();
+  assert.deepEqual(after.summary, before.summary); assert.deepEqual(after.equity, before.equity);
+  assert.equal(after.profile.balance, 10105.4); assert.ok(after.trades.every(row => row.partial_closes.length === 0));
+  assert.deepEqual(after.summary.tp_partial_pnl, {}); assert.deepEqual(after.summary.tp_partial_count, {});
+  assert.equal(after.summary.tp_recorded_count, 3);
 });
 
 test('editing/deleting a prior trade recomputes every subsequent cash risk', async t => {

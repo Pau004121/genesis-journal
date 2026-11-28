@@ -172,3 +172,75 @@ test('actual values and TP/Fib metadata reject nonfinite, fractional, unsafe, or
   for (const fib_target of ['x'.repeat(81), '1.618\n2.618', {}]) assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 1, {fib_target})]), /Fib target/);
   assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 1, {actual_planned_rr_input: true})]), /Planned R:R/);
 });
+
+test('multiple partial closes form one actual trade without double counting a supplied scalar total', () => {
+  const result = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 999, {
+    partial_closes: [{tp_hit: 1, pnl: 5.40}, {tp_hit: 2, pnl: 3.20}], tp_hit: 99,
+  })]);
+  assert.equal(result.trades.length, 1); assert.equal(result.final_balance, 108.60);
+  const row = result.trades[0]; assert.equal(row.pnl, 8.60); assert.equal(row.actual_pnl_input, 8.60);
+  assert.equal(row.outcome, 'win'); assert.equal(row.r_multiple, null);
+  assert.deepEqual(row.tp_hits, [1, 2]); assert.equal(row.tp_hit, 2);
+  assert.deepEqual(result.summary.tp_hit_counts, {'1': 1, '2': 1});
+  assert.equal(result.summary.tp_recorded_count, 1);
+  assert.deepEqual(result.summary.tp_partial_pnl, {'1': 5.40, '2': 3.20});
+  assert.deepEqual(result.summary.tp_partial_count, {'1': 1, '2': 1});
+});
+
+test('duplicate targets count once per trade while all partial allocations and stop-loss money remain exact', () => {
+  const result = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {
+    partial_closes: [{tp_hit: 1, pnl: 5.4}, {tp_hit: 1, pnl: 1}, {tp_hit: 2, pnl: 3.2}, {tp_hit: 0, pnl: -10}],
+  })]);
+  assert.equal(result.final_balance, 99.60); assert.equal(result.trades[0].outcome, 'loss');
+  assert.deepEqual(result.trades[0].tp_hits, [1, 2]);
+  assert.deepEqual(result.summary.tp_hit_counts, {'1': 1, '2': 1});
+  assert.deepEqual(result.summary.tp_partial_count, {'0': 1, '1': 2, '2': 1});
+  assert.deepEqual(result.summary.tp_partial_pnl, {'0': -10, '1': 6.4, '2': 3.2});
+  const onlyOther = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {
+    partial_closes: [{tp_hit: 0, pnl: -1}, {tp_hit: null, pnl: 1}],
+  })]);
+  assert.equal(onlyOther.trades[0].outcome, 'breakeven'); assert.deepEqual(onlyOther.trades[0].tp_hits, [0]);
+  assert.deepEqual(onlyOther.summary.tp_hit_counts, {'0': 1});
+});
+
+test('partial rows settle individually before summing, including offsetting large cents', () => {
+  const rounded = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {
+    partial_closes: [{tp_hit: 1, pnl: 0.105}, {tp_hit: 2, pnl: 0.105}],
+  })]);
+  assert.deepEqual(rounded.trades[0].partial_closes.map(row => row.pnl), [0.11, 0.11]);
+  assert.equal(rounded.trades[0].pnl, 0.22); assert.equal(rounded.final_balance, 100.22);
+  const tiny = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {
+    partial_closes: [{tp_hit: null, pnl: 0.004}, {tp_hit: null, pnl: 0.004}],
+  })]);
+  assert.equal(tiny.trades[0].pnl, 0); assert.equal(tiny.trades[0].outcome, 'breakeven');
+  const large = 45035996273704.95;
+  const cancel = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {
+    partial_closes: [large, large, large, -large, -large, -large].map(pnl => ({tp_hit: null, pnl})),
+  })]);
+  assert.equal(cancel.final_balance, 100); assert.equal(cancel.summary.net_profit, 0);
+});
+
+test('legacy tag-only trades receive no fabricated partial dollar allocation', () => {
+  const result = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 5.4, {tp_hit: 1}),
+    actual('b', '2026-01-02', 1, {partial_closes: [{tp_hit: 1, pnl: 1}, {tp_hit: 2, pnl: 2}]}),
+    actual('c', '2026-01-03', -1, {tp_hit: 2})]);
+  assert.deepEqual(result.summary.tp_hit_counts, {'1': 2, '2': 2});
+  assert.equal(result.summary.tp_recorded_count, 3);
+  assert.deepEqual(result.summary.tp_partial_pnl, {'1': 1, '2': 2});
+  assert.deepEqual(result.summary.tp_partial_count, {'1': 1, '2': 1});
+});
+
+test('stored partial JSON parses safely and rejects excessive or invalid allocations', () => {
+  const stored = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {
+    partial_closes_json: JSON.stringify([{tp_hit: 20, pnl: 2.15}]),
+  })]);
+  assert.deepEqual(stored.trades[0].partial_closes, [{tp_hit: 20, pnl: 2.15}]);
+  assert.equal('partial_closes_json' in stored.trades[0], false);
+  for (const rows of [[...Array(51)].map(() => ({tp_hit: 1, pnl: 1})), [{tp_hit: -1, pnl: 1}],
+    [{tp_hit: 1.5, pnl: 1}], [{tp_hit: 1001, pnl: 1}], [{tp_hit: 1, pnl: true}], [{tp_hit: 1, pnl: '0x10'}],
+    [{tp_hit: 1, pnl: Infinity}], [null]]) {
+    assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {partial_closes: rows})]));
+  }
+  const limit = [...Array(50)].map(() => ({tp_hit: null, pnl: 0}));
+  assert.equal(replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {partial_closes: limit})]).final_balance, 100);
+});

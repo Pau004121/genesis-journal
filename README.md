@@ -1,6 +1,6 @@
 # Genesis Journal
 
-A shared HTML trading journal with a dark green dashboard, monthly calendar, actual-P&L balances, TP and Fib tags, public profiles, and chart screenshots.
+A shared HTML trading journal with a dark green dashboard, monthly calendar, actual-P&L balances, partial closes, TP and Fib tags, public profiles, and chart screenshots.
 
 **Live site:** https://genesis-journal-pau.vercel.app
 
@@ -10,7 +10,7 @@ The app, API requests, and images stay on this address while the existing databa
 
 1. Open the app and create an account with a username and a 15–128 character password. No email or external sign-in is required. Save the recovery code shown after account creation; it is displayed only once.
 2. Create a profile, choose a starting balance, and choose whether your profile should be public.
-3. Add a trade with its date, time, trading session, instrument, direction, and actual signed net profit or loss in dollars. Optionally record planned R:R, the TP hit, and a Fib level or target note.
+3. Add a trade with its date, time, trading session, instrument, direction, and actual signed net profit or loss in dollars. For partial exits, enter each close and let the app add the results. Optionally record planned R:R, TP hits, and a Fib level or target note.
 4. Optionally attach up to four PNG, JPEG, or WebP screenshots, up to 5 MB each. Images are private unless you select **Show new images on my public profile**. Notes always remain private.
 5. Explore your calendar, R-multiples, win rate, profit factor, drawdown, and detailed trade ledger. Community profiles are read-only to everyone except their owner.
 
@@ -36,15 +36,25 @@ For each journal entry, choose Asia, London, New York, overlap, Other, or Not se
 
 Enter the trade's actual net result: `+5.40` adds $5.40 to the balance, `-2.25` subtracts $2.25, and `0` records breakeven. For example, a $100 balance becomes $105.40 after a +$5.40 trade. Enter the amount after fees; the journal does not calculate or deduct them again. Win/loss/breakeven follows the settled amount automatically. Money settles to cents with decimal half-up rounding.
 
+Choose **Partial closes** when a position closes in several parts. Record each portion's signed net result and TP stage, up to 50 rows. TP 1 at +$5.40 and TP 2 at +$3.20 add to +$8.60: one trade, one win, and one calendar entry. Include any remaining loss under Other close / SL. Each row settles to cents before summing; the total is calculated automatically.
+
 Changing the starting balance, backdating a trade, editing a result, or deleting a trade replays balances in chronological order. Same-time trades use creation order. Actual dollar results remain fixed when the starting balance changes. Actual losses may leave a negative balance, allowing the journal to record the result you enter.
 
 Actual P&L alone does not establish the original risk, so actual-P&L entries show risk and realized R as unavailable. Optional planned R:R is metadata and never changes the entered P&L. R statistics use only trades with a known R value and show their coverage.
 
-TP tags record the highest target you select: No TP, TP 1, TP 2, TP 3, and so on. Breakdown totals count each selected tag once; a TP 3 tag does not automatically add TP 1 and TP 2 hits. Not recorded is distinct from No TP. The optional Fib field is a text note, not an automatic price calculation.
+TP statistics count every explicitly recorded numbered target once per trade. A trade can therefore count under both TP 1 and TP 2; repeated closes at TP 1 still count as one TP 1 trade, while all their profits are added. Earlier stages are never assumed from a higher target. No TP counts only trades without a numbered target, and Not recorded stays distinct from No TP.
+
+The target breakdown shows partial P&L only when close amounts were recorded. A single total with a TP tag does not invent an allocation to that target. Other close / SL amounts can include a residual loss on a trade that also hit a TP. The optional Fib field is a text note, not an automatic price calculation.
 
 Historical percentage-risk and cash-risk entries keep their original calculations. Opening one in the edit form shows its current P&L; saving the new form records that amount as actual P&L. The profile has no default risk setting.
 
 Backtest studio supports SMA crossover and RSI mean reversion on clearly labelled synthetic samples or an OHLC CSV. Its strategy risk-percentage setting and calculated results are separate from actual-P&L journal entries. Signals use completed candles and fill at the following open. Stops take priority when a bar touches both stop and target. Backtests are research results and do not modify your personal journal.
+
+## Resetting
+
+**Reset form** clears unsaved fields and attachments on a new trade. When editing, **Revert changes** reloads that saved trade; it does not erase your journal.
+
+**Reset journal** removes all saved trades and their image attachments from your own journal. Your account, profile, visibility, and starting balance stay in place, and the balance returns to that starting amount. Review the displayed counts and type `RESET` to confirm. If another tab changes the journal before you confirm, reopen the dialog to review the latest version.
 
 ## Source and hosting
 

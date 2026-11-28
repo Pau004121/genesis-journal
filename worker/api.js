@@ -1,4 +1,4 @@
-import { replayTrades, summarizeTrades, roundMoney, moneyCents, MAX_CASH_RISK } from './domain.js';
+import { replayTrades, summarizeTrades, roundMoney, moneyCents, MAX_CASH_RISK, normalizePartialCloses, partialCloseTotal } from './domain.js';
 import { handleAuth, resolveIdentity } from './auth.js';
 import { isAllowedOrigin } from './origin.js';
 
@@ -86,7 +86,7 @@ function validateProfile(payload, current) {
   };
 }
 
-function validateTrade(payload, profile, current) {
+function validateTrade(payload, profile, current, currentPnl) {
   const values = {...current, ...payload};
   const clock = values.time === undefined ? '12:00' : values.time;
   if (typeof clock !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(clock)) {
@@ -104,8 +104,27 @@ function validateTrade(payload, profile, current) {
   let riskAmount = current?.risk_amount_input ?? null;
   let riskPercent = current?.risk_percent ?? 1;
   let actualPnl = current?.actual_pnl_input ?? null;
+  let closes;
+  try { closes = normalizePartialCloses(current?.partial_closes_json); }
+  catch (error) { throw new ApiError(400, error.message); }
+  const clearingCloses = Object.hasOwn(payload, 'partial_closes') && Array.isArray(payload.partial_closes) && payload.partial_closes.length === 0;
+  if (Object.hasOwn(payload, 'partial_closes')) {
+    if (!Array.isArray(payload.partial_closes)) throw new ApiError(400, 'Partial closes must be an array; use [] to clear the breakdown');
+    try { closes = normalizePartialCloses(payload.partial_closes); }
+    catch (error) { throw new ApiError(400, error.message); }
+  }
   if (Object.hasOwn(payload, 'actual_pnl')) {
     actualPnl = roundMoney(number(payload.actual_pnl, 'Actual P&L', -MAX_CASH_RISK, MAX_CASH_RISK));
+  } else if (clearingCloses && current) {
+    actualPnl = currentPnl ?? actualPnl;
+  }
+  if (closes.length) {
+    let total;
+    try { total = partialCloseTotal(closes); } catch (error) { throw new ApiError(400, error.message); }
+    if (Object.hasOwn(payload, 'actual_pnl') && moneyCents(actualPnl) !== moneyCents(total)) {
+      throw new ApiError(400, 'Actual P&L must match the sum of partial closes. Edit the partial rows or clear the breakdown before changing the total.');
+    }
+    actualPnl = total;
   }
   const isActual = actualPnl !== null;
   let actualRR = null, plannedRR, outcome;
@@ -133,7 +152,10 @@ function validateTrade(payload, profile, current) {
     outcome = values.outcome;
   }
   let tpHit = current?.tp_hit ?? null;
-  if (Object.hasOwn(payload, 'tp_hit')) {
+  if (closes.length) {
+    const positive = closes.map(close => close.tp_hit).filter(tag => tag > 0);
+    tpHit = positive.length ? Math.max(...positive) : closes.some(close => close.tp_hit === 0) ? 0 : null;
+  } else if (Object.hasOwn(payload, 'tp_hit')) {
     tpHit = payload.tp_hit === null ? null : number(payload.tp_hit, 'TP hit', 0, 1000);
     if (tpHit !== null && !Number.isInteger(tpHit)) throw new ApiError(400, 'TP hit must be a whole number from 0 to 1000');
   }
@@ -148,6 +170,7 @@ function validateTrade(payload, profile, current) {
     planned_rr: plannedRR, actual_pnl_input: actualPnl, actual_planned_rr_input: actualRR,
     risk_percent: riskPercent, risk_amount_input: riskAmount,
     tp_hit: tpHit, fib_target: target,
+    partial_closes_json: closes.length ? JSON.stringify(closes) : null,
     outcome, notes: text(values.notes === undefined ? '' : values.notes, 'Notes', 2000),
   };
 }
@@ -223,8 +246,10 @@ function imageView(image) {
 
 async function deleteObjects(bucket, keys) {
   if (!bucket || !keys.length) return;
-  try { await bucket.delete(keys); }
-  catch (error) { console.error('Private image cleanup failed', error.message); }
+  for (let start = 0; start < keys.length; start += 1000) {
+    try { await bucket.delete(keys.slice(start, start + 1000)); }
+    catch (error) { console.error('Private image cleanup failed', error.message); }
+  }
 }
 
 async function readImage(db, bucket, userId, id) {
@@ -436,8 +461,11 @@ async function changeTrade(db, userId, payload, operation, bucket) {
     if (operation !== 'add' && !existing) throw new ApiError(404, 'Trade not found in your journal');
     if (operation === 'add' && rows.length >= MAX_TRADES) throw new ApiError(400, 'A journal can contain up to 5,000 trades');
     const stamp = new Date().toISOString();
+    const clearing = existing && Array.isArray(payload.partial_closes) && payload.partial_closes.length === 0
+      && !Object.hasOwn(payload, 'actual_pnl') && normalizePartialCloses(existing.partial_closes_json).length > 0;
+    const currentPnl = clearing ? calculate(profile, rows).trades.find(item => item.id === existing.id)?.pnl : undefined;
     const trade = operation === 'delete' ? existing : {
-      ...existing, ...validateTrade(payload, profile, existing), id: existing?.id ?? newId,
+      ...existing, ...validateTrade(payload, profile, existing, currentPnl), id: existing?.id ?? newId,
       profile_id: profile.id, created_at: existing?.created_at ?? stamp, updated_at: stamp,
     };
     const nextRows = operation === 'delete' ? rows.filter(item => item.id !== trade.id)
@@ -450,18 +478,18 @@ async function changeTrade(db, userId, payload, operation, bucket) {
     if (operation === 'add') {
       change = statement(db, `INSERT INTO trades
         (id, profile_id, date, time, session, symbol, side, planned_rr, risk_percent, risk_amount_input,
-          actual_pnl_input, actual_planned_rr_input, tp_hit, fib_target, outcome, notes, created_at, updated_at)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+          actual_pnl_input, actual_planned_rr_input, tp_hit, fib_target, partial_closes_json, outcome, notes, created_at, updated_at)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
       trade.id, profile.id, trade.date, trade.time, trade.session, trade.symbol, trade.side, trade.planned_rr,
       trade.risk_percent, trade.risk_amount_input, trade.actual_pnl_input, trade.actual_planned_rr_input,
-      trade.tp_hit, trade.fib_target, trade.outcome, trade.notes, trade.created_at, trade.updated_at);
+      trade.tp_hit, trade.fib_target, trade.partial_closes_json, trade.outcome, trade.notes, trade.created_at, trade.updated_at);
     } else if (operation === 'update') {
       change = statement(db, `UPDATE trades SET date = ?, time = ?, session = ?, symbol = ?, side = ?, planned_rr = ?,
         risk_percent = ?, risk_amount_input = ?, actual_pnl_input = ?, actual_planned_rr_input = ?,
-        tp_hit = ?, fib_target = ?, outcome = ?, notes = ?, updated_at = ?
+        tp_hit = ?, fib_target = ?, partial_closes_json = ?, outcome = ?, notes = ?, updated_at = ?
         WHERE id = ? AND profile_id = ? AND changes() = 1`,
       trade.date, trade.time, trade.session, trade.symbol, trade.side, trade.planned_rr, trade.risk_percent, trade.risk_amount_input,
-      trade.actual_pnl_input, trade.actual_planned_rr_input, trade.tp_hit, trade.fib_target,
+      trade.actual_pnl_input, trade.actual_planned_rr_input, trade.tp_hit, trade.fib_target, trade.partial_closes_json,
       trade.outcome, trade.notes, stamp, trade.id, profile.id);
     } else {
       change = statement(db, 'DELETE FROM trades WHERE id = ? AND profile_id = ? AND changes() = 1', trade.id, profile.id);
@@ -487,6 +515,27 @@ function csvValue(value) {
   // Public notes/ticker data must remain text when opened in a spreadsheet.
   if (/^[=+@\t\r]/.test(text) || (/^-/.test(text) && !NUMERIC.test(text))) text = `'${text}`;
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+async function resetJournal(db, bucket, userId, payload) {
+  if (payload.confirmation !== 'RESET') throw new ApiError(400, 'Type RESET to confirm clearing your saved journal');
+  const expected = revision(payload);
+  if (expected === null) throw new ApiError(400, 'The current journal revision is required to reset saved trades');
+  const profile = await owned(db, userId);
+  if (!profile) throw new ApiError(400, 'Create your profile before resetting a journal');
+  ensureRevision(profile, expected);
+  const count = await first(db, 'SELECT COUNT(*) AS count FROM trades WHERE profile_id = ?', profile.id);
+  const keys = (await all(db, 'SELECT object_key FROM trade_images WHERE profile_id = ?', profile.id)).map(image => image.object_key);
+  const results = await db.batch([
+    statement(db, `UPDATE profiles SET revision = revision + 1, updated_at = ?
+      WHERE id = ? AND owner_id = ? AND revision = ?`, new Date().toISOString(), profile.id, userId, expected),
+    statement(db, 'DELETE FROM trades WHERE profile_id = ? AND changes() = 1', profile.id),
+  ]);
+  if (results[0].meta.changes !== 1) throw new ApiError(409, 'This journal changed. Refresh before clearing saved trades.');
+  await deleteObjects(bucket, keys);
+  const saved = await owned(db, userId);
+  const replay = replayTrades(saved, await rawTrades(db, saved.id));
+  return json({profile: profileView(saved, replay), revision: saved.revision, deleted_trades: count.count, deleted_images: keys.length});
 }
 
 async function readProfile(db, userId, url) {
@@ -533,9 +582,10 @@ export async function handleApi(request, env) {
         const fields = ['id', 'symbol', 'side', 'entry_time', 'exit_time', 'session', 'risk_percent', 'risk_amount_input', 'risk_amount',
           'planned_rr', 'outcome', 'pnl', 'r_multiple', 'balance_before', 'balance_after', 'entry_price',
           'exit_price', 'stop_loss', 'take_profit', 'quantity', 'actual_pnl_input', 'actual_planned_rr_input',
-          'tp_hit', 'fib_target', ...(isOwner ? ['notes'] : [])];
+          'tp_hit', 'fib_target', 'partial_closes', 'tp_hits', ...(isOwner ? ['notes'] : [])];
         const trades = result.trades.filter(trade => trade.exit_time.startsWith(selectedMonth));
-        const lines = [fields.join(','), ...trades.map(trade => fields.map(field => csvValue(trade[field])).join(','))];
+        const lines = [fields.join(','), ...trades.map(trade => fields.map(field => csvValue(
+          ['partial_closes', 'tp_hits'].includes(field) ? JSON.stringify(trade[field]) : trade[field])).join(','))];
         return new Response('\uFEFF' + lines.join('\r\n'), {headers: {
           'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store',
           'content-disposition': `attachment; filename="genesis-${profile.handle}-${selectedMonth}.csv"`,
@@ -545,12 +595,13 @@ export async function handleApi(request, env) {
       throw new ApiError(404, 'API endpoint not found');
     }
     if (request.method !== 'POST') throw new ApiError(405, 'Method not allowed');
-    if (!['/api/profile', '/api/trades', '/api/trades/update', '/api/trades/delete', '/api/images', '/api/images/delete'].includes(url.pathname)) {
+    if (!['/api/profile', '/api/trades', '/api/trades/update', '/api/trades/delete', '/api/images', '/api/images/delete', '/api/journal/reset'].includes(url.pathname)) {
       throw new ApiError(404, 'API endpoint not found');
     }
     if (!userId) throw new ApiError(401, 'Sign in to save your journal');
     if (url.pathname === '/api/images') return await uploadImage(request, db, env.BUCKET, userId, env);
     const payload = await readBody(request, env);
+    if (url.pathname === '/api/journal/reset') return await resetJournal(db, env.BUCKET, userId, payload);
     if (url.pathname === '/api/images/delete') return await deleteImage(db, env.BUCKET, userId, payload);
     if (url.pathname === '/api/profile') return await saveProfile(db, userId, payload);
     return await changeTrade(db, userId, payload, ({'/api/trades': 'add', '/api/trades/update': 'update', '/api/trades/delete': 'delete'})[url.pathname], env.BUCKET);

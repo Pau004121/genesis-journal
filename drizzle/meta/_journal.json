@@ -43,6 +43,13 @@
       "when": 1795864800000,
       "tag": "0005_actual_pnl",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1795868400000,
+      "tag": "0006_partial_closes",
+      "breakpoints": true
     }
   ]
 }

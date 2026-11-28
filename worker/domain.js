@@ -49,6 +49,7 @@ const round = (value, digits = 3) => Number(value.toFixed(digits));
 
 function knownNumber(value) {
   if (!['number', 'string'].includes(typeof value) || (typeof value === 'string' && !value.trim())) return null;
+  if (typeof value === 'string' && !/^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return null;
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric : null;
 }
@@ -66,6 +67,40 @@ function fibTarget(value) {
   if (typeof value !== 'string' || value.length > 80 || /[\u0000-\u001f\u007f]/.test(value))
     throw new Error('Fib target must be a single line of up to 80 characters.');
   return value.trim() || null;
+}
+
+export function normalizePartialCloses(value) {
+  if (value === null || value === undefined) return [];
+  if (typeof value === 'string') {
+    if (value.length > 20000) throw new Error('Partial closes exceed the supported size.');
+    try { value = JSON.parse(value); } catch { throw new Error('Partial closes must contain valid JSON.'); }
+  }
+  if (!Array.isArray(value) || value.length > 50) throw new Error('Record up to 50 partial closes as an array.');
+  return value.map(row => {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || knownNumber(row.pnl) === null)
+      throw new Error('Each partial close needs a finite signed P&L amount.');
+    return {tp_hit: takeProfit(row.tp_hit), pnl: roundMoney(finite(row.pnl, 'Partial close P&L', -MAX_CASH_RISK, MAX_CASH_RISK))};
+  });
+}
+
+function boundedCents(value, label) {
+  if (value > BigInt(MAX_CASH_CENTS) || value < -BigInt(MAX_CASH_CENTS)) throw new Error(`${label} exceeds the supported money range.`);
+  return Number(value);
+}
+
+export function partialCloseTotal(rows) {
+  const cents = rows.reduce((sum, row) => sum + BigInt(moneyCents(row.pnl)), 0n);
+  return boundedCents(cents, 'Partial close total') / 100;
+}
+
+function partialRows(trade) {
+  return normalizePartialCloses(trade.partial_closes_json ?? trade.partial_closes);
+}
+
+function targetHits(rows, fallback) {
+  const tags = [...new Set(rows.length ? rows.map(row => row.tp_hit).filter(tag => tag !== null) : fallback === null ? [] : [fallback])];
+  const positive = tags.filter(tag => tag > 0).sort((a, b) => a - b);
+  return positive.length ? positive : tags.includes(0) ? [0] : [];
 }
 
 function stamp(trade) {
@@ -95,6 +130,7 @@ export function summarizeTrades(trades = [], initialBalance = 25000) {
   let longestWin = 0, longestLoss = 0, sumR = 0, sumRR = 0, totalVolume = 0;
   let rCount = 0, rrCount = 0, tpCount = 0;
   const tpCounts = {};
+  const partialPnl = {}, partialCount = {};
   let best = null, worst = null, net = 0;
   for (const trade of trades) {
     const pnl = moneyCents(trade.pnl ?? 0);
@@ -109,9 +145,14 @@ export function summarizeTrades(trades = [], initialBalance = 25000) {
     const r = knownNumber(trade.r_multiple), rr = knownNumber(trade.planned_rr);
     if (r !== null) { sumR += r; rCount++; }
     if (rr !== null && rr > 0) { sumRR += rr; rrCount++; }
-    const tp = trade.tp_hit;
-    if (typeof tp === 'number' && Number.isInteger(tp) && tp >= 0 && tp <= 1000) {
-      tpCounts[tp] = (tpCounts[tp] || 0) + 1; tpCount++;
+    const closes = partialRows(trade);
+    const tp = typeof trade.tp_hit === 'number' && Number.isInteger(trade.tp_hit) && trade.tp_hit >= 0 && trade.tp_hit <= 1000 ? trade.tp_hit : null;
+    const hits = targetHits(closes, tp);
+    for (const tag of hits) tpCounts[tag] = (tpCounts[tag] || 0) + 1;
+    if (hits.length) tpCount++;
+    for (const close of closes) if (close.tp_hit !== null) {
+      partialPnl[close.tp_hit] = (partialPnl[close.tp_hit] ?? 0n) + BigInt(moneyCents(close.pnl));
+      partialCount[close.tp_hit] = (partialCount[close.tp_hit] || 0) + 1;
     }
     totalVolume += finite(trade.quantity ?? 0, 'Quantity');
   }
@@ -130,6 +171,8 @@ export function summarizeTrades(trades = [], initialBalance = 25000) {
     total_r: rCount ? round(sumR, 4) : count ? null : 0,
     r_trades_count: rCount, rr_trades_count: rrCount,
     tp_hit_counts: tpCounts, tp_recorded_count: tpCount,
+    tp_partial_pnl: Object.fromEntries(Object.entries(partialPnl).map(([tag, value]) => [tag, boundedCents(value, 'Partial TP P&L') / 100])),
+    tp_partial_count: partialCount,
     max_drawdown: drawdown / 100,
     max_drawdown_pct: drawdownPct === null ? null : round(drawdownPct, 2),
     consecutive_wins: longestWin, consecutive_losses: longestLoss,
@@ -154,12 +197,13 @@ export function replayTrades(profile, trades = []) {
   if (ordered.length) equity.push({date: ordered[0]._stamp.slice(0, 10) + 'T00:00:00', value: starting / 100});
   for (const input of ordered) {
     const { _stamp, ...trade } = input;
-    const isActual = trade.actual_pnl_input !== null && trade.actual_pnl_input !== undefined;
+    const closes = partialRows(trade);
+    const isActual = closes.length > 0 || (trade.actual_pnl_input !== null && trade.actual_pnl_input !== undefined);
     const isCashRisk = !isActual && trade.risk_amount_input !== null && trade.risk_amount_input !== undefined;
     let riskPercent = null, rr = null, outcome, risk = null, pnl;
     if (isActual) {
-      if (knownNumber(trade.actual_pnl_input) === null) throw new Error('Actual P&L must be a finite signed dollar amount.');
-      pnl = moneyCents(finite(trade.actual_pnl_input, 'Actual P&L', -MAX_CASH_RISK, MAX_CASH_RISK));
+      if (!closes.length && knownNumber(trade.actual_pnl_input) === null) throw new Error('Actual P&L must be a finite signed dollar amount.');
+      pnl = closes.length ? moneyCents(partialCloseTotal(closes)) : moneyCents(finite(trade.actual_pnl_input, 'Actual P&L', -MAX_CASH_RISK, MAX_CASH_RISK));
       outcome = pnl > 0 ? 'win' : pnl < 0 ? 'loss' : 'breakeven';
       if (trade.actual_planned_rr_input !== null && trade.actual_planned_rr_input !== undefined) {
         if (knownNumber(trade.actual_planned_rr_input) === null) throw new Error('Planned R:R must be a finite positive number.');
@@ -181,12 +225,14 @@ export function replayTrades(profile, trades = []) {
     cash += pnl;
     if (!Number.isSafeInteger(cash) || ((isCashRisk || isActual) && Math.abs(cash) > MAX_CASH_CENTS)) throw new Error('Balance exceeds the supported money range.');
     const side = ({buy: 'long', sell: 'short'})[trade.side] || trade.side || 'long';
-    const row = { ...trade, source: trade.source || 'manual', outcome, side,
+    const hits = targetHits(closes, closes.length ? null : takeProfit(trade.tp_hit));
+    const {partial_closes_json: _storedCloses, ...publicInputs} = trade;
+    const row = { ...publicInputs, source: trade.source || 'manual', outcome, side,
       date: _stamp.slice(0, 10), time: _stamp.slice(11, 16),
       risk_percent: riskPercent, risk_amount_input: isCashRisk ? risk / 100 : null,
       actual_pnl_input: isActual ? pnl / 100 : null,
       actual_planned_rr_input: isActual ? rr : null,
-      tp_hit: takeProfit(trade.tp_hit), fib_target: fibTarget(trade.fib_target),
+      partial_closes: closes, tp_hits: hits, tp_hit: hits.length ? hits.at(-1) : null, fib_target: fibTarget(trade.fib_target),
       planned_rr: rr, risk_amount: isActual ? null : risk / 100, pnl: pnl / 100,
       r_multiple: isActual ? null : risk ? round(pnl / risk, 4) : 0,
       balance_before: before / 100, balance_after: cash / 100,
