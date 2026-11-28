@@ -13,8 +13,8 @@ const base=()=>({selected_month:'2026-11',is_owner:true,profile:{handle:'test-ac
   summary:{net_profit:3.15,total_trades:2,win_rate:50,profit_factor:2.4,max_drawdown:2.25,avg_r:null,r_trades_count:0,final_balance:153.15},
   period_cash_flow_summary:{deposits:50,withdrawals:0},daily:[{date:'2026-11-28',pnl:3.15,trades:2,closed_trades:2,wins:1,losses:1,breakeven:0}],
   performance_equity:[{date:'2026-11-01T00:00:00',value:100},{date:'2026-11-28T12:00:00',value:105.4},{date:'2026-11-28T13:00:00',value:103.15}],
-  period_trades:[{id:'a',symbol:'EURUSD',side:'long',status:'closed',exit_time:'2026-11-28T12:00:00',pnl:5.4,lifetime_pnl:8.6,r_multiple:null,planned_rr:null,tp_hits:[1],images:[]},
-    {id:'b',symbol:'GBPUSD',side:'short',status:'closed',exit_time:'2026-11-28T13:00:00',pnl:-2.25,r_multiple:null,planned_rr:2,tp_hits:[0],images:[]}]});
+  period_trades:[{id:'a',symbol:'EURUSD',side:'long',session:'new_york',status:'closed',exit_time:'2026-11-28T12:00:00',pnl:5.4,lifetime_pnl:8.6,r_multiple:null,planned_rr:null,tp_hits:[1],images:[]},
+    {id:'b',symbol:'GBPUSD',side:'short',session:'london',status:'closed',exit_time:'2026-11-28T13:00:00',pnl:-2.25,r_multiple:null,planned_rr:2,tp_hits:[0],images:[]}]});
 const output=bytes=>Buffer.from(bytes).toString('latin1');
 const pageCount=text=>(text.match(/\/Type \/Page\b/g)||[]).length;
 
@@ -23,6 +23,7 @@ test('monthly PDF keeps financial separation and a simple date/profit/result led
   assert.equal(text.slice(0,8),'%PDF-1.3');assert.ok(text.endsWith('%%EOF'));assert.ok(pageCount(text)>=2);
   for(const phrase of ['November 2026','Demo account','PROFIT / LOSS','Daily profit / loss','RESULT','EURUSD','GBPUSD','Period funding: deposits','Full +$8.60'])assert.ok(text.includes(phrase),phrase);
   assert.ok(text.includes('+$3.15'));assert.ok(text.includes('$153.15'));assert.doesNotMatch(text,/R coverage|AVERAGE REALIZED R|PLAN R:R|TP HITS|\(STATUS\)|0\.00R|NaN|undefined|\[object Object\]/);assert.deepEqual(input,before);
+  for(const phrase of ['DIRECTION','SESSION','(Long)','(Short)','New York','London'])assert.ok(text.includes(phrase),phrase);
 });
 
 test('date-only gold trades show signed profit/loss without instrument or advanced fields',async()=>{
@@ -63,6 +64,7 @@ test('selected screenshots embed locally with captions and point labels; failure
   const calls=[],fetch=async(url,options)=>{calls.push({url,options});return new Response(PNG,{headers:{'content-type':'image/png'}});};
   const bytes=await createMonthlyReport(detail,'2026-11',{jsPDF,includeScreenshots:true,fetch}),text=output(bytes);
   assert.ok(text.includes('/Subtype /Image'));assert.ok(text.includes('Entry setup caption'));assert.ok(text.includes('Entry point'));assert.equal(calls.length,1);assert.equal(calls[0].options.credentials,'same-origin');assert.equal(calls[0].options.redirect,'error');
+  assert.ok(text.includes('Long | New York | Profit / loss +$5.40'));
   detail.period_trades[0].images.push({id:'private',url:'/api/images/private',caption:'Missing private screenshot',annotations:[]});
   const warnings=[],broken=output(await createMonthlyReport(detail,'2026-11',{jsPDF,includeScreenshots:true,fetch:async()=>new Response('Not found',{status:404}),onWarning:message=>warnings.push(message)}));
   assert.ok(broken.includes('Image unavailable'));assert.ok(broken.includes('PROFIT / LOSS'));assert.equal(warnings.length,2);

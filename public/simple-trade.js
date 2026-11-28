@@ -1,5 +1,10 @@
 import {moneyCents, MAX_CASH_RISK} from '../worker/domain.js';
 
+const SIDE_LABELS = {long:'Long',short:'Short'};
+const SESSION_LABELS = {unspecified:'Not set',asia:'Asia',london:'London',new_york:'New York',overlap:'London / New York',other:'Other'};
+export const tradeSideLabel = side => Object.hasOwn(SIDE_LABELS,side) ? SIDE_LABELS[side] : 'Not set';
+export const tradeSessionLabel = session => Object.hasOwn(SESSION_LABELS,session) ? SESSION_LABELS[session] : 'Not set';
+
 /** A signed, net dollar result. Blank values never silently become breakeven. */
 export function parseSignedPnl(value) {
   if (typeof value === 'string') {
@@ -63,19 +68,29 @@ export function simpleResultSummary(trades = []) {
  * omit financial inputs so attaching a picture cannot rewrite historical modes,
  * dated partial closes, or an unfinished position's status.
  */
-export function buildSimpleTradePayload({date, pnl}, current = null) {
+export function buildSimpleTradePayload(input, current = null) {
+  let {date, pnl} = input;
   date = calendarDate(date);
   const actualPnl = parseSignedPnl(pnl);
-  if (!current) return {date, time:'12:00', symbol:'XAUUSD', side:'long', status:'closed',
+  const metadata = {};
+  for (const [field,labels,fallback] of [['side',SIDE_LABELS,'long'],['session',SESSION_LABELS,'unspecified']]) {
+    if (Object.hasOwn(input,field)) {
+      const value = input[field];
+      if (typeof value !== 'string' || !Object.hasOwn(labels,value))
+        throw new Error(field === 'side' ? 'Choose Long or Short.' : 'Choose a valid trading session.');
+      if (!current || value !== (current[field] ?? fallback)) metadata[field] = value;
+    } else if (!current) metadata[field] = fallback;
+  }
+  if (!current) return {date, time:'12:00', symbol:'XAUUSD', ...metadata, status:'closed',
     remaining_percent:0, actual_pnl:actualPnl, planned_rr:null};
 
   const oldDate = getSimpleTradeDate(current);
   const previous = current.has_realized_pnl === false || current.has_realized_pnl === 0 ? null : current.pnl ?? current.actual_pnl_input;
-  if (date === oldDate && previous != null && actualPnl === parseSignedPnl(previous)) return {};
+  if (date === oldDate && previous != null && actualPnl === parseSignedPnl(previous)) return metadata;
 
   // A changed result is one finished settlement. Advanced metadata stays intact
   // through omission; existing symbol, side, time, notes and labels are retained.
-  const payload = {date, actual_pnl:actualPnl, partial_closes:[], status:'closed', remaining_percent:0};
+  const payload = {date, actual_pnl:actualPnl, partial_closes:[], status:'closed', remaining_percent:0, ...metadata};
   const clock = current.time ?? current.entry_time?.slice(11,16) ?? '12:00';
   if (current.opened_at && `${date}T${clock}` < current.opened_at.slice(0,16)) payload.opened_at = null;
   return payload;

@@ -104,6 +104,7 @@
     <div class="panel-heading"><div><div class="eyebrow">KEEP IT SIMPLE</div><h2 id="manual-dialog-title">Add a result<span class="title-dot">.</span></h2></div><button type="button" class="icon-button" id="close-manual-dialog" aria-label="Close trade form" data-icon="x"></button></div>
     <div class="simple-trade-context"><span id="manual-instrument" class="simple-instrument">XAUUSD</span><span id="manual-profile-target"></span></div>
     <label class="simple-date-field">Date<input id="manual-date" name="date" type="date" min="1900-01-01" max="2100-12-31" required></label>
+    <div class="simple-trade-label-fields"><label>Direction<select id="manual-side" name="side"><option value="long">Long</option><option value="short">Short</option></select></label><label>Session<select id="manual-session" name="session"><option value="unspecified">Not set</option><option value="asia">Asia</option><option value="london">London</option><option value="new_york">New York</option><option value="overlap">London / New York overlap</option><option value="other">Other</option></select></label></div>
     <label class="simple-pnl-field">Profit or loss ($)<input id="manual-pnl" name="pnl" type="text" inputmode="decimal" maxlength="32" placeholder="+100 or -89" autocomplete="off" required aria-describedby="manual-result-help"></label>
     <p id="manual-result-help" class="field-help">Use + for profit and − for loss. Enter 0 for breakeven.</p>
     <div id="manual-preview" class="simple-result-preview" aria-live="polite"></div>

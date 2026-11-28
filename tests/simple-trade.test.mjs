@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseSignedPnl,buildSimpleTradePayload,getSimpleTradeDate,simpleResultSummary} from '../public/simple-trade.js';
+import {parseSignedPnl,buildSimpleTradePayload,getSimpleTradeDate,simpleResultSummary,tradeSideLabel,tradeSessionLabel} from '../public/simple-trade.js';
 import {MAX_CASH_RISK,replayTrades} from '../worker/domain.js';
 
 test('signed results accept profit, loss, Unicode minus and explicit zero with exact cent rounding',()=>{
@@ -13,7 +13,7 @@ test('signed results accept profit, loss, Unicode minus and explicit zero with e
 
 test('new simple entries need only a valid date and net result and always record XAUUSD',()=>{
   const payload=buildSimpleTradePayload({date:'2026-11-28',pnl:'+100'});
-  assert.deepEqual(payload,{date:'2026-11-28',time:'12:00',symbol:'XAUUSD',side:'long',status:'closed',remaining_percent:0,actual_pnl:100,planned_rr:null});
+  assert.deepEqual(payload,{date:'2026-11-28',time:'12:00',symbol:'XAUUSD',side:'long',session:'unspecified',status:'closed',remaining_percent:0,actual_pnl:100,planned_rr:null});
   assert.equal(buildSimpleTradePayload({date:'2024-02-29',pnl:'-89'}).actual_pnl,-89);
   assert.equal(buildSimpleTradePayload({date:'2026-11-28',pnl:0}).actual_pnl,0);
   for(const date of ['2026-02-29','2026-04-31','2026-13-01','0000-01-01','2101-01-01','2026-1-1','',null])
@@ -88,4 +88,45 @@ test('simple result statistics include every recorded result regardless of hidde
   assert.equal(simpleResultSummary([{pnl:-.01},{pnl:0}]).expectancy,-.01);
   for(const field of ['final_balance','max_drawdown','max_drawdown_pct','deposits','withdrawals','return_pct'])assert.equal(field in summary,false);
   const empty=simpleResultSummary([]);assert.equal(empty.total_trades,0);assert.equal(empty.net_profit,0);assert.equal(empty.profit_factor,null);
+});
+
+test('simple entries support Long/Short and validated sessions with shared display labels',()=>{
+  const newTrade=buildSimpleTradePayload({date:'2026-11-28',pnl:'+100',side:'short',session:'london'});
+  assert.equal(newTrade.side,'short');assert.equal(newTrade.session,'london');assert.equal(newTrade.symbol,'XAUUSD');
+  assert.equal(tradeSideLabel(newTrade.side),'Short');assert.equal(tradeSideLabel('long'),'Long');assert.equal(tradeSideLabel(null),'Not set');
+  const labels={unspecified:'Not set',asia:'Asia',london:'London',new_york:'New York',overlap:'London / New York',other:'Other'};
+  for(const[session,label]of Object.entries(labels)){
+    assert.equal(buildSimpleTradePayload({date:'2026-11-28',pnl:0,session}).session,session);
+    assert.equal(tradeSessionLabel(session),label);
+  }
+  assert.equal(tradeSessionLabel('invalid'),'Not set');
+  for(const side of ['buy','sell','LONG','',null,undefined,1])
+    assert.throws(()=>buildSimpleTradePayload({date:'2026-11-28',pnl:1,side}),/Long or Short/);
+  for(const session of ['New York','LONDON','',null,undefined,1])
+    assert.throws(()=>buildSimpleTradePayload({date:'2026-11-28',pnl:1,session}),/valid trading session/);
+});
+
+test('metadata-only direction/session changes preserve percentage, fixed risk and dated partial accounting exactly',()=>{
+  const profile={starting_balance:1000,risk_percent:1},raw=[
+    {id:'percent',date:'2026-11-25',time:'10:00',side:'long',session:'asia',symbol:'EURUSD',risk_percent:1,planned_rr:2,outcome:'win'},
+    {id:'cash',date:'2026-11-26',time:'09:30',side:'long',session:'asia',symbol:'GBPUSD',risk_percent:1,risk_amount_input:25,planned_rr:2,outcome:'loss'},
+    {id:'partials',date:'2026-11-28',time:'12:00',side:'long',session:'asia',symbol:'XAUUSD',actual_pnl_input:8.6,status:'partial',remaining_percent:50,
+      opened_at:'2026-11-28T10:00',notes:'Keep private',review:{lessons:'Keep'},setup_tags:['Keep'],
+      partial_closes:[{date:'2026-11-29',time:'12:00',tp_hit:1,pnl:5.4},{date:'2026-12-02',time:'15:00',tp_hit:2,pnl:3.2}]},
+  ];
+  const funding=[{id:'deposit',date:'2026-11-20',time:'12:00',type:'deposit',amount:100}],before=replayTrades(profile,raw,funding);
+  const edits=new Map(before.trades.map(current=>{
+    assert.deepEqual(buildSimpleTradePayload({date:getSimpleTradeDate(current),pnl:current.pnl,side:current.side,session:current.session},current),{});
+    const edit=buildSimpleTradePayload({date:getSimpleTradeDate(current),pnl:current.pnl,side:'short',session:'london'},current);
+    assert.deepEqual(edit,{side:'short',session:'london'});return[current.id,edit];
+  }));
+  const next=raw.map(row=>({...row,...edits.get(row.id)})),after=replayTrades(profile,next,funding);
+  assert.equal(after.final_balance,before.final_balance);assert.deepEqual(after.summary,before.summary);
+  const financialEvents=ledger=>ledger.cash_events.map(({side,session,...event})=>event);
+  assert.deepEqual(financialEvents(after),financialEvents(before));
+  assert.equal(next[0].actual_pnl_input,undefined);assert.equal(next[0].risk_percent,1);assert.equal(next[1].risk_amount_input,25);
+  assert.deepEqual(next[2].partial_closes,raw[2].partial_closes);assert.equal(next[2].status,'partial');assert.equal(next[2].opened_at,raw[2].opened_at);
+  assert.equal(after.trades.every(row=>row.side==='short'&&row.session==='london'),true);
+  const changed=buildSimpleTradePayload({date:'2026-12-03',pnl:-89,side:'short',session:'new_york'},before.trades.find(row=>row.id==='partials'));
+  assert.deepEqual(changed,{date:'2026-12-03',actual_pnl:-89,partial_closes:[],status:'closed',remaining_percent:0,side:'short',session:'new_york'});
 });

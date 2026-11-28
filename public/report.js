@@ -1,5 +1,5 @@
 import {moneyCents} from '../worker/domain.js';
-import {simpleResultSummary} from './simple-trade.js';
+import {simpleResultSummary,tradeSideLabel,tradeSessionLabel} from './simple-trade.js';
 
 const GREEN=[0,116,82],INK=[23,42,35],MUTED=[100,117,109],LIGHT=[239,246,242],RED=[185,56,63];
 const LIMIT_IMAGES=12,MAX_IMAGE_BYTES=5*1024*1024,MAX_PIXELS=10000000;
@@ -119,14 +119,14 @@ export async function createMonthlyReport(detail,month,{includeScreenshots=false
   y+=3;rule();heading('Trades');
   paragraph(`${trades.length} trades in this ledger; profit/loss ${signed(centsSum(trades))}. ${ids===null?'All recorded trades for this month are included.':'Only your selected trades are listed.'} The summary and calendar cover the full month.`);
   const showInstrument=trades.some(trade=>trade.symbol&&trade.symbol!=='XAUUSD');
-  const widths=showInstrument?[40,39,51,48]:[50,70,58],labels=showInstrument?['DATE','INSTRUMENT','PROFIT / LOSS','RESULT']:['DATE','PROFIT / LOSS','RESULT'];
+  const widths=showInstrument?[28,27,20,32,39,32]:[30,21,39,48,40],labels=showInstrument?['DATE','INSTRUMENT','DIRECTION','SESSION','PROFIT / LOSS','RESULT']:['DATE','DIRECTION','SESSION','PROFIT / LOSS','RESULT'];
   tableHead(labels,widths);
   if(!trades.length)paragraph('No trades to list for this month.');
   for(const trade of trades){
     const total=known(trade.lifetime_pnl)&&known(trade.pnl)&&moneyCents(trade.lifetime_pnl)!==moneyCents(trade.pnl)?'\nFull '+signed(trade.lifetime_pnl):'';
     const result=!known(trade.pnl)?'Not recorded':trade.pnl>0?'Win':trade.pnl<0?'Loss':'Break-even';
     if(y+17>BOTTOM){newPage();heading('Trades - continued');tableHead(labels,widths);}
-    row([String(trade.exit_time||trade.date||'').slice(0,10),...(showInstrument?[String(trade.symbol||'')]:[]),signed(trade.pnl)+total,result],widths,{pnl:trade.pnl,pnlColumn:showInstrument?2:1,onPageBreak:()=>{heading('Trades - continued');tableHead(labels,widths);}});
+    row([String(trade.exit_time||trade.date||'').slice(0,10),...(showInstrument?[String(trade.symbol||'')]:[]),tradeSideLabel(trade.side),tradeSessionLabel(trade.session),signed(trade.pnl)+total,result],widths,{pnl:trade.pnl,pnlColumn:showInstrument?4:3,onPageBreak:()=>{heading('Trades - continued');tableHead(labels,widths);}});
   }
   paragraph('For a trade recorded across several months, this ledger shows this month’s amount and its full total separately.');
 
@@ -135,7 +135,7 @@ export async function createMonthlyReport(detail,month,{includeScreenshots=false
     if(images.length>LIMIT_IMAGES)warn(`Only the first ${LIMIT_IMAGES} selected screenshots were included.`);
     for(const {trade,image}of selected){
       newPage();heading('Selected trade screenshot');
-      paragraph(`${showInstrument?(trade.symbol||'')+' | ':''}${String(trade.exit_time||trade.date||'').slice(0,10)} | Profit / loss ${signed(trade.pnl)}`);
+      paragraph(`${showInstrument?(trade.symbol||'')+' | ':''}${String(trade.exit_time||trade.date||'').slice(0,10)} | ${tradeSideLabel(trade.side)} | ${tradeSessionLabel(trade.session)} | Profit / loss ${signed(trade.pnl)}`);
       const caption=image.caption||image.name||'Chart screenshot';paragraph(caption,178,9,INK);
       try{
         const asset=await readImage(image,fetcher),scale=Math.min(178/asset.width,180/asset.height),width=asset.width*scale,height=asset.height*scale,x=M+(178-width)/2,top=y;

@@ -8,11 +8,11 @@ A simple XAUUSD journal: choose a date, enter your actual profit or loss, and at
 
 1. Sign up with a username and password, then save your recovery code.
 2. Create a journal account with a name and starting balance.
-3. Choose the trade's calendar date and enter a signed dollar result, such as `+100`, `-89`, or `0`.
+3. Choose the trade's calendar date, Long or Short, and its trading session. Enter a signed dollar result, such as `+100`, `-89`, or `0`.
 4. Optionally attach up to four PNG, JPEG, or WebP images, up to 5 MB each.
 5. Save. The balance, monthly calendar, and profit/loss statistics update automatically.
 
-New manual entries always use XAUUSD. There are no instrument, direction, risk, trade status, entry-time, Fib, planned R:R, setup-tag, or session fields in the simple entry form. Enter your actual net result after fees; the journal does not deduct costs again. A starting balance of $1,000 becomes $1,100 after `+100`, then $1,011 after `-89`. Money settles to cents.
+New manual entries always use XAUUSD. Long/Short and the session are labels you choose; changing them does not change your profit or loss. Sessions are Asia, London, New York, London/New York overlap, Other, or Not set. There are no risk, trade status, entry-time, Fib, planned R:R, or setup-tag fields in the simple entry form. Enter your actual net result after fees; the journal does not deduct costs again. A starting balance of $1,000 becomes $1,100 after `+100`, then $1,011 after `-89`. Money settles to cents.
 
 Images appear directly with trade results. Click one to see it larger. Images remain private unless you explicitly share them with a public journal. Stored captions and annotations remain visible with their original image permissions.
 
