@@ -177,21 +177,141 @@ test('compounded risk replays chronological trades and reconciles monthly totals
   assert.deepEqual(february.body.months, ['2026-01', '2026-02']);
 });
 
-test('starting balance changes replay history; default risk changes future trades only', async t => {
+test('starting balance changes replay legacy percentages but profile risk settings are no longer editable', async t => {
   const f = await fixture(t);
   await f.profile('alice');
   await f.request('/api/trades', {user: 'alice', payload: f.trade()});
   const update = await f.request('/api/profile', {user: 'alice', payload: {starting_balance: 20000, risk_percent: 2}});
   assert.equal(update.status, 200);
   assert.equal(update.body.profile.balance, 20400);
-  const next = await f.request('/api/trades', {user: 'alice', payload: {date: '2026-02-01', side: 'short', planned_rr: 1, outcome: 'win'}});
-  assert.equal(next.body.trade.risk_percent, 2);
+  assert.equal(update.body.profile.risk_percent, 1);
+  const missing = await f.request('/api/trades', {user: 'alice', payload: {date: '2026-02-01', side: 'short', planned_rr: 1, outcome: 'win'}});
+  assert.equal(missing.status, 400);
+  const next = await f.request('/api/trades', {user: 'alice', payload: {date: '2026-02-01', side: 'short', planned_rr: 1, risk_amount: 408, outcome: 'win'}});
+  assert.equal(next.body.trade.risk_percent, null);
+  assert.equal(next.body.trade.risk_amount_input, 408);
   assert.equal(next.body.trade.risk_amount, 408);
   assert.equal(next.body.trade.pnl, 408);
   const detail = await f.request('/api/profile?handle=alice&month=2026-02');
   assert.equal(detail.body.trades[0].risk_percent, 1);
   assert.equal(detail.body.trades[0].risk_amount, 200);
   assert.equal(detail.body.profile.balance, 20808);
+});
+
+test('manual dollar risks persist and keep fixed P&L across profile balance changes and monthly exports', async t => {
+  const f = await fixture(t);
+  const profile = await f.profile('alice', {risk_percent: 8});
+  assert.equal(profile.risk_percent, 1);
+  const first = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_amount: 250})});
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  assert.equal(first.body.trade.risk_amount_input, 250);
+  assert.equal(first.body.trade.risk_percent, null);
+  assert.equal(first.body.trade.pnl, 500);
+  const second = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-02-01', risk_amount: 500, outcome: 'loss'})});
+  assert.equal(second.body.profile.balance, 10000);
+  const changed = await f.request('/api/profile', {user: 'alice', payload: {starting_balance: 20000, risk_percent: 10}});
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.profile.risk_percent, 1);
+  assert.equal(changed.body.profile.balance, 20000);
+  const detail = await f.request('/api/profile?handle=alice&month=2026-02', {user: 'alice'});
+  assert.deepEqual(detail.body.trades.map(trade => [trade.risk_amount_input, trade.risk_amount, trade.pnl]), [[250, 250, 500], [500, 500, -500]]);
+  assert.deepEqual(detail.body.equity.map(point => point.value), [20500, 20000]);
+  assert.equal(detail.body.summary.net_profit, -500);
+  const edited = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id, notes: 'Cash risk retained'}});
+  assert.equal(edited.body.trade.risk_amount_input, 250);
+  const csv = await f.request('/api/trades.csv?handle=alice&month=2026-01');
+  assert.ok(csv.body.includes('risk_percent,risk_amount_input,risk_amount'));
+  assert.ok(csv.body.includes(',,250,250,2,win,500,2,'));
+  const stored = await f.DB.prepare('SELECT risk_amount_input FROM trades WHERE id = ?').bind(first.body.trade.id).first();
+  assert.equal(stored.risk_amount_input, 250);
+});
+
+test('cash risk supports more than ten percent and all available cash, with clear validation afterward', async t => {
+  const f = await fixture(t); await f.profile('alice');
+  const high = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_amount: 10000, outcome: 'loss'})});
+  assert.equal(high.status, 201, JSON.stringify(high.body));
+  assert.equal(high.body.profile.balance, 0);
+  const after = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-02-01', risk_amount: 1})});
+  assert.equal(after.status, 400);
+  assert.match(after.body.error, /available balance/);
+  const missing = f.trade(); delete missing.risk_percent;
+  assert.match((await f.request('/api/trades', {user: 'alice', payload: missing})).body.error, /dollar amount/);
+  for (const risk_amount of [null, 0, -1, true, 'Infinity', 1e20]) {
+    const invalid = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_amount})});
+    assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
+  }
+});
+
+test('historical cash edits, deletions, and backdates reject unaffordable replays without saving', async t => {
+  const f = await fixture(t); await f.profile('alice');
+  const first = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-01', risk_amount: 5000})});
+  const second = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-02', risk_amount: 15000, outcome: 'loss'})});
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  const savedRevision = second.body.profile.revision;
+  const requests = [
+    ['/api/trades/update', {trade_id: first.body.trade.id, outcome: 'loss'}],
+    ['/api/trades/delete', {trade_id: first.body.trade.id}],
+    ['/api/trades/update', {trade_id: second.body.trade.id, date: '2025-12-31'}],
+    ['/api/profile', {starting_balance: 1000}],
+  ];
+  for (const [path, payload] of requests) {
+    const result = await f.request(path, {user: 'alice', payload});
+    assert.equal(result.status, 400, JSON.stringify(result.body));
+    assert.match(result.body.error, /available balance/);
+  }
+  const detail = await f.request('/api/profile?handle=alice&month=2026-01', {user: 'alice'});
+  assert.equal(detail.body.profile.balance, 5000);
+  assert.equal(detail.body.profile.revision, savedRevision);
+  assert.equal(detail.body.trades.length, 2);
+  assert.equal(detail.body.trades[0].outcome, 'win');
+  assert.equal(detail.body.trades[1].date, '2026-01-02');
+});
+
+test('explicitly entering cash on a legacy trade switches only that trade while edits preserve percentage history', async t => {
+  const f = await fixture(t); await f.profile('alice');
+  const legacy = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_percent: 2})});
+  assert.equal(legacy.body.trade.risk_amount, 200);
+  assert.equal(legacy.body.trade.risk_amount_input, null);
+  const note = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: legacy.body.trade.id, notes: 'Legacy percentage retained'}});
+  assert.equal(note.body.trade.risk_percent, 2);
+  assert.equal(note.body.trade.risk_amount_input, null);
+  const cash = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: legacy.body.trade.id, risk_amount: 350}});
+  assert.equal(cash.status, 200);
+  assert.equal(cash.body.trade.risk_amount_input, 350);
+  assert.equal(cash.body.trade.risk_percent, null);
+  assert.equal(cash.body.profile.balance, 10700);
+});
+
+test('cash migration leaves existing captured percentages and journal totals unchanged', async t => {
+  const DB = new D1Database(':memory:'); t.after(() => DB.close());
+  const cashIndex = migrationFiles.indexOf('0004_cash_risk.sql');
+  assert.ok(cashIndex >= 0);
+  for (let index = 0; index < migrations.length; index++) if (index !== cashIndex) await DB.exec(migrations[index]);
+  const actorCookie = await testSession(DB, 'alice');
+  const stamp = '2026-01-01T00:00:00Z';
+  await DB.prepare(`INSERT INTO profiles (id,owner_id,handle,display_name,starting_balance,risk_percent,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?)`).bind('legacy-profile', 'alice', 'alice', 'Alice', 10000, 2, stamp, stamp).run();
+  await DB.prepare(`INSERT INTO trades (id,profile_id,date,time,symbol,side,planned_rr,risk_percent,outcome,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).bind('legacy-trade', 'legacy-profile', '2026-01-10', '12:00', 'EURUSD', 'long', 2, 3, 'win', stamp, stamp).run();
+  const request = (path, payload) => handleApi(new Request(ORIGIN + path, {
+    method: payload === undefined ? 'GET' : 'POST', headers: {cookie: actorCookie, origin: ORIGIN, 'content-type': 'application/json'},
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+  }), {DB});
+  const before = await (await request('/api/profile?handle=alice&month=2026-01')).json();
+  await DB.exec(migrations[cashIndex]);
+  const after = await (await request('/api/profile?handle=alice&month=2026-01')).json();
+  assert.deepEqual(after.summary, before.summary);
+  assert.deepEqual(after.equity, before.equity);
+  assert.equal(after.trades[0].id, 'legacy-trade');
+  assert.equal(after.trades[0].risk_percent, 3);
+  assert.equal(after.trades[0].risk_amount_input, null);
+  assert.equal(after.trades[0].risk_amount, 300);
+  assert.equal(after.profile.balance, 10600);
+  const saved = await (await request('/api/profile', {bio: 'Updated profile', risk_percent: 9})).json();
+  assert.equal(saved.profile.risk_percent, 2);
+  assert.equal(saved.profile.balance, 10600);
+  const raw = await DB.prepare('SELECT risk_percent,risk_amount_input FROM trades WHERE id = ?').bind('legacy-trade').first();
+  assert.equal(raw.risk_percent, 3); assert.equal(raw.risk_amount_input, null);
 });
 
 test('editing/deleting a prior trade recomputes every subsequent cash risk', async t => {
@@ -325,8 +445,8 @@ test('CSV has accurate derived money, blank unknown execution values, and privat
   assert.equal(publicCsv.status, 200);
   assert.equal(publicCsv.body.includes('notes'), false);
   assert.equal(publicCsv.body.includes('PRIVATE'), false);
-  assert.ok(publicCsv.body.includes('risk_percent,risk_amount,planned_rr,outcome,pnl,r_multiple,balance_before,balance_after'));
-  assert.ok(publicCsv.body.includes(',1,100,2,win,200,2,10000,10200,,,,,'));
+  assert.ok(publicCsv.body.includes('risk_percent,risk_amount_input,risk_amount,planned_rr,outcome,pnl,r_multiple,balance_before,balance_after'));
+  assert.ok(publicCsv.body.includes(',1,,100,2,win,200,2,10000,10200,,,,,'));
   const ownCsv = await f.request('/api/trades.csv?handle=alice&month=2026-01', {user: 'alice'});
   assert.ok(ownCsv.body.includes('notes'));
   assert.ok(ownCsv.body.includes("'=PRIVATE()"));
@@ -360,7 +480,7 @@ test('chosen session, date, and time persist after reopening storage and partial
   };
   assert.equal((await request('/api/profile', {display_name: 'Alice', handle: 'alice', starting_balance: 10000, risk_percent: 2})).status, 201);
   const added = await request('/api/trades', {date: '2026-06-17', time: '09:45', session: 'london',
-    symbol: 'GBPUSD', side: 'long', planned_rr: 1.5, outcome: 'win'});
+    symbol: 'GBPUSD', side: 'long', planned_rr: 1.5, risk_amount: 200, outcome: 'win'});
   assert.equal(added.status, 201, JSON.stringify(added.body));
   assert.equal(added.body.trade.session, 'london');
   assert.equal(added.body.trade.exit_time, '2026-06-17T09:45:00');
@@ -413,7 +533,7 @@ test('session migration preserves existing trades and defaults legacy and omitte
   assert.match(await csv.text(), /entry_time,exit_time,session,risk_percent/);
   const omitted = await handleApi(new Request(`${ORIGIN}/api/trades`, {method: 'POST',
     headers: {cookie: actorCookie, origin: ORIGIN, 'content-type': 'application/json'},
-    body: JSON.stringify({date: '2026-02-01', symbol: 'EURUSD', side: 'short', planned_rr: 2, outcome: 'loss'}),
+    body: JSON.stringify({date: '2026-02-01', symbol: 'EURUSD', side: 'short', planned_rr: 2, risk_percent: 1, outcome: 'loss'}),
   }), {DB});
   assert.equal(omitted.status, 201);
   assert.equal((await omitted.json()).trade.session, 'unspecified');

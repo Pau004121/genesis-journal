@@ -1,5 +1,5 @@
 'use strict';
-import { replayTrades as replayJournal } from '../worker/domain.js';
+import { replayTrades as replayJournal, moneyCents, multiplyCents } from '../worker/domain.js';
 import { getFxSession,formatClock } from './clock.js';
 
 const paths = {
@@ -88,7 +88,7 @@ function renderAccounts(){
   const p=state.ownProfile;
   $('.profile .avatar').textContent=(p?.display_name||'GJ').slice(0,2).toUpperCase();
   $('.profile strong').textContent=p?.display_name||'Personal workspace';
-  $('#account-list').innerHTML=p?`<button class="account-item ${state.handle===p.handle?'selected':''}" data-profile="${escapeHTML(p.handle)}"><span class="account-emoji">${icon('book')}</span><span><strong>${escapeHTML(p.display_name)}</strong><small>@${escapeHTML(p.handle)} · ${p.is_public?'Public':'Private'}</small></span></button><button class="nav-item profile-settings-link" data-edit-profile>${icon('sliders')}Balance & risk settings</button>`:`<div class="sidebar-onboarding"><span class="square-icon">${icon('book')}</span><strong>A journal of your own.</strong><p>Save your trades and track your progress across devices.</p><button class="button secondary" data-edit-profile>Get started</button></div>`;
+  $('#account-list').innerHTML=p?`<button class="account-item ${state.handle===p.handle?'selected':''}" data-profile="${escapeHTML(p.handle)}"><span class="account-emoji">${icon('book')}</span><span><strong>${escapeHTML(p.display_name)}</strong><small>@${escapeHTML(p.handle)} · ${p.is_public?'Public':'Private'}</small></span></button><button class="nav-item profile-settings-link" data-edit-profile>${icon('sliders')}Balance settings</button>`:`<div class="sidebar-onboarding"><span class="square-icon">${icon('book')}</span><strong>A journal of your own.</strong><p>Save your trades and track your progress across devices.</p><button class="button secondary" data-edit-profile>Get started</button></div>`;
   const user=state.session?.user;
   if(user)$('#account-list').insertAdjacentHTML('beforeend',`<button class="nav-item profile-settings-link" data-account-security>${icon('shield')}Account security</button>`);
   $('#auth-controls').innerHTML=user?`<button class="profile-user-button" data-edit-profile><span class="avatar small">${escapeHTML((p?.display_name||user.username||'You').slice(0,2).toUpperCase())}</span><span>${escapeHTML(p?.display_name||user.username||'Set up profile')}</span></button><button class="icon-button security-top-button" data-account-security aria-label="Account security" title="Account security">${icon('shield')}</button><button class="signout-link" data-auth-logout>Sign out</button>`:'<button id="signin-link" class="button secondary sign-in-button" data-auth-open>Sign in</button>';
@@ -98,13 +98,13 @@ function updateAccessUI(){
   const owner=Boolean(state.data?.is_owner);$$('.owner-only').forEach(el=>el.classList.toggle('hidden',!owner));
   const banner=$('#view-access-banner');if(!banner||!state.data)return;
   const p=state.data.profile;
-  banner.innerHTML=owner?`<div>${icon('shield')}<span>Your journal · Only you can edit these trades.</span></div><div class="profile-banner-actions">${p.is_public?`<button class="text-button" data-copy-profile>Copy profile link ${icon('external')}</button>`:''}<button class="text-button" data-edit-profile>Balance & risk settings ${icon('sliders')}</button></div>`:`<div>${icon('lock')}<span>${state.handle==='demo'?'Example journal · Illustrative demo trades.':`Viewing @${escapeHTML(p.handle)} · Read only.`}</span></div>${state.ownProfile?`<button class="text-button" data-profile="${escapeHTML(state.ownProfile.handle)}">Open my journal ${icon('external')}</button>`:'<button class="text-button" data-edit-profile>Create your profile '+icon('plus')+'</button>'}`;
+  banner.innerHTML=owner?`<div>${icon('shield')}<span>Your journal · Only you can edit these trades.</span></div><div class="profile-banner-actions">${p.is_public?`<button class="text-button" data-copy-profile>Copy profile link ${icon('external')}</button>`:''}<button class="text-button" data-edit-profile>Balance settings ${icon('sliders')}</button></div>`:`<div>${icon('lock')}<span>${state.handle==='demo'?'Example journal · Illustrative demo trades.':`Viewing @${escapeHTML(p.handle)} · Read only.`}</span></div>${state.ownProfile?`<button class="text-button" data-profile="${escapeHTML(state.ownProfile.handle)}">Open my journal ${icon('external')}</button>`:'<button class="text-button" data-edit-profile>Create your profile '+icon('plus')+'</button>'}`;
   banner.classList.toggle('owner-banner',owner);
 }
 function openProfileForm(){
   if(!state.session?.user){openAuth('login');return;}
   const form=$('#profile-form');form.reset();const p=state.ownProfile;
-  if(p){for(const name of ['display_name','handle','bio','starting_balance','risk_percent'])form.elements.namedItem(name).value=p[name]??'';form.elements.namedItem('is_public').checked=p.is_public;}
+  if(p){for(const name of ['display_name','handle','bio','starting_balance'])form.elements.namedItem(name).value=p[name]??'';form.elements.namedItem('is_public').checked=p.is_public;}
   $('#profile-dialog-title').textContent=p?'Your starting point.':'Make it your own.';$('#profile-error').classList.add('hidden');$('#profile-dialog').showModal();
 }
 function clearAuthSecrets(){
@@ -221,7 +221,7 @@ function renderOverview() {
     metric('Average R',rformat(s.avg_r),'Net result per unit of risk','target',tone(s.avg_r)),
     metric('Max drawdown',`${s.max_drawdown_pct==null?'—':num(s.max_drawdown_pct)}<span style="font-size:.62em;margin-left:2px">%</span>`,`${usd(s.max_drawdown)} · at trade close`,'trending-down')
   ].join('');
-  $('#account-details').innerHTML=`<div class="account-detail-list">${detailRow('Profile',`@${escapeHTML(a.handle)}`)}${detailRow('Visibility',`<span class="badge">${a.is_public?'PUBLIC':'PRIVATE'}</span>`)}${detailRow('Starting balance',usd(a.initial_balance))}${detailRow('Current equity',usd(a.equity))}${detailRow('All-time net P&L',`<span class="${tone(l.net_profit)}">${usd(l.net_profit,true)}</span>`)}${detailRow('Risk per trade',`${num(a.risk_percent)}%`)}${detailRow('Data source',({demo:'Sample journal',manual:'Manual journal',mixed:'Demo & manual',uploaded_csv:'Price CSV'})[a.source]||'Synthetic demo')}${detailRow('Currency','USD')}</div>`;
+  $('#account-details').innerHTML=`<div class="account-detail-list">${detailRow('Profile',`@${escapeHTML(a.handle)}`)}${detailRow('Visibility',`<span class="badge">${a.is_public?'PUBLIC':'PRIVATE'}</span>`)}${detailRow('Starting balance',usd(a.initial_balance))}${detailRow('Current equity',usd(a.equity))}${detailRow('All-time net P&L',`<span class="${tone(l.net_profit)}">${usd(l.net_profit,true)}</span>`)}${detailRow('Data source',({demo:'Sample journal',manual:'Manual journal',mixed:'Demo & manual',uploaded_csv:'Price CSV'})[a.source]||'Synthetic demo')}${detailRow('Currency','USD')}</div>`;
   $('#calendar-title').textContent=monthTitle(state.month);
   $('#calendar-summary').innerHTML=`<div><small>MONTH P&L</small><strong class="${tone(s.net_profit)}">${usd(s.net_profit,true)}</strong></div><div><small>WIN / LOSS</small><strong><span class="positive">${s.wins}</span> <span style="color:#496c54">/</span> <span class="negative">${s.losses}</span></strong></div><div><small>WIN RATE</small><strong>${num(s.win_rate,1)}%</strong></div><div><small>NET R</small><strong class="${tone(monthlyR)}">${rformat(monthlyR)}</strong></div>`;
   renderCalendar(); renderEquity();
@@ -350,26 +350,32 @@ function openManualForm(day='',trade=null){
   $('#manual-profile-target').innerHTML=`${icon('book')}<span>${escapeHTML(state.ownProfile.display_name)} <small>@${escapeHTML(state.ownProfile.handle)}</small></span>`;
   const localToday=new Date().toLocaleDateString('en-CA'),defaultDay=day||(localToday.startsWith(state.month)?localToday:`${state.month}-01`);
   form.elements.namedItem('date').value=trade?trade.exit_time.slice(0,10):defaultDay;
-  form.elements.namedItem('risk_percent').value=trade?.risk_percent??state.ownProfile.risk_percent;
+  form.elements.namedItem('risk_amount').value=trade?(trade.risk_amount_input??trade.risk_amount):'';
   if(trade){for(const key of ['symbol','side','planned_rr','notes','session'])form.elements.namedItem(key).value=trade[key]??'';form.elements.namedItem('time').value=trade.exit_time.slice(11,16);form.elements.namedItem('session').value=trade.session||'unspecified';}
   form.elements.namedItem('outcome').value=trade?(trade.outcome||(trade.pnl>0?'win':trade.pnl<0?'loss':'breakeven')):'win';
   $('#manual-dialog-title').innerHTML=trade?'Edit your trade<span class="title-dot">.</span>':'Log a trade<span class="title-dot">.</span>';
   $('#manual-save-label').textContent=trade?'Save changes':'Save trade';$('#manual-error').classList.add('hidden');updateManualPreview();$('#manual-trade-dialog').showModal();
 }
 function updateManualPreview(){
-  const form=$('#manual-trade-form'),pct=Number(form.elements.namedItem('risk_percent').value),rr=Number(form.elements.namedItem('planned_rr').value),outcome=form.elements.namedItem('outcome').value;
+  const form=$('#manual-trade-form'),riskInput=form.elements.namedItem('risk_amount'),amount=Number(riskInput.value),rr=Number(form.elements.namedItem('planned_rr').value),outcome=form.elements.namedItem('outcome').value;
   $$('[data-outcome]').forEach(button=>{const selected=button.dataset.outcome===outcome;button.classList.toggle('active',selected);button.setAttribute('aria-pressed',String(selected));});
   const stamp=`${form.elements.namedItem('date').value}T${form.elements.namedItem('time').value||'12:00'}:00`;
   const edited=(state.data?.trades||[]).find(t=>t.id===manualEditId),created=edited?.created_at||new Date().toISOString();
   const prior=(state.data?.trades||[]).filter(t=>t.id!==manualEditId&&(t.exit_time<stamp||(t.exit_time===stamp&&((t.created_at||'')<created||((t.created_at||'')===created&&String(t.id)<String(manualEditId||'~'))))));
-  let before=state.data?.profile.starting_balance||0;
-  try{before=replayJournal(state.data?.profile||{starting_balance:10000,risk_percent:1},prior).final_balance;}catch{}
-  const valid=Number.isFinite(pct)&&pct>0&&pct<=10&&Number.isFinite(rr)&&rr>0&&rr<=100;
-  const balanceCents=Math.round(before*100),riskBp=Math.round(pct*100),rrBp=Math.round(rr*100);
-  const riskCents=valid?Math.floor((Math.max(0,balanceCents)*riskBp+5000)/10000):0;
-  const pnl=valid?(outcome==='win'?Math.floor((riskCents*rrBp+50)/100)/100:outcome==='loss'?-riskCents/100:0):0;
+  let before=state.data?.profile.starting_balance||0,priorError='';
+  try{before=replayJournal(state.data?.profile||{starting_balance:10000,risk_percent:1},prior).final_balance;}
+  catch(error){priorError=`Earlier trades cannot be recalculated for this date: ${error.message||'An earlier entry would become unfunded. Check its amount or choose another date.'}`;}
+  let valid=!priorError&&Number.isFinite(amount)&&amount>0&&Number.isFinite(rr)&&rr>0&&rr<=100,riskCents=0,pnl=0,message=priorError||'Choose the dollar amount you want to risk on this trade.';
+  riskInput.setCustomValidity(priorError);
+  if(valid){
+    try{riskCents=moneyCents(amount);if(riskCents<=0)valid=false;
+      if(riskCents>moneyCents(before)){message='The amount risked must fit the balance before this trade.';riskInput.setCustomValidity(message);valid=false;}
+      else message=`${usd(riskCents/100)} chosen risk · Balance before: ${usd(before)}. This entry keeps its dollar amount.`;
+      if(valid)pnl=(outcome==='win'?multiplyCents(riskCents,rr):outcome==='loss'?-riskCents:0)/100;
+    }catch{valid=false;message='Choose a valid dollar amount and reward multiple.';}
+  }
   const r=riskCents?pnl/(riskCents/100):0;
-  $('#manual-preview').innerHTML=`<div><span>Calculated P&L</span><strong class="${tone(pnl)}">${valid?usd(pnl,true):'—'}</strong></div><div><span>Realized R</span><strong class="${tone(r)}">${valid?rformat(r):'—'}</strong></div><span class="manual-preview-icon">${icon(outcome==='win'?'trending-up':outcome==='loss'?'trending-down':'target')}</span><small class="risk-preview-note">${num(pct)}% of ${usd(before)} = ${usd(riskCents/100)} at risk. Later balances recalculate when you save.</small>`;
+  $('#manual-preview').innerHTML=`<div><span>Calculated P&L</span><strong class="${tone(pnl)}">${valid?usd(pnl,true):'—'}</strong></div><div><span>Realized R</span><strong class="${tone(r)}">${valid?rformat(r):'—'}</strong></div><span class="manual-preview-icon">${icon(outcome==='win'?'trending-up':outcome==='loss'?'trending-down':'target')}</span><small class="risk-preview-note">${escapeHTML(message)}</small>`;
 }
 function imageGallery(images){
   if(!images?.length)return '';
@@ -388,7 +394,7 @@ async function uploadTradeImage(tradeId,item){
 }
 function openManualTrade(t) {
   const outcome=({win:'Win',loss:'Loss',breakeven:'Breakeven'})[t.outcome]||(t.pnl>0?'Win':t.pnl<0?'Loss':'Breakeven');
-  showDrawer(`<div class="drawer-title"><h2>${escapeHTML(t.symbol)}</h2><span class="side-badge ${t.side==='short'?'short':''}">${t.side==='short'?'SHORT':'LONG'}</span><span class="badge">${t.source==='demo'?'EXAMPLE':'MANUAL'}</span></div><p class="drawer-subtitle">${fullDate(t.exit_time)} · ${time(t.exit_time)}</p><div class="drawer-pnl"><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong><p>Calculated from your risk, R:R, and selected result</p></div><div class="drawer-stats"><div class="drawer-stat"><span>Realized R-multiple</span><strong class="${tone(t.r_multiple)}">${rformat(t.r_multiple)}</strong></div><div class="drawer-stat"><span>Planned risk : reward</span><strong>1 : ${num(t.planned_rr)}</strong></div></div>${detailRow('Trade result',`<span class="${tone(t.pnl)}">${outcome}</span>`)}${detailRow('Risk per trade',`${num(t.risk_percent)}%`)}${detailRow('Balance before',usd(t.balance_before))}${detailRow('Amount at risk',usd(t.risk_amount))}${detailRow('Target reward',usd(t.risk_amount*t.planned_rr))}${detailRow('Trade date',fullDate(t.exit_time))}${detailRow('Time',time(t.exit_time))}${detailRow('Trading session',sessionChip(t.session))}${detailRow('Balance after',usd(t.balance_after))}${imageGallery(t.images)}${t.notes?`<div class="manual-notes"><span>YOUR NOTES</span><p>${escapeHTML(t.notes)}</p></div>`:''}<div class="trade-explanation">Risk is your saved risk % of the balance before this trade. A win earns R:R × risk; a loss records −1R. Balances compound in date order.</div>${state.data.is_owner?`<div class="manual-entry-actions"><button class="button secondary" data-edit-trade="${escapeHTML(t.id)}">${icon('sliders')}Edit trade</button><button class="text-button delete-entry-button" data-show-delete="${escapeHTML(t.id)}">Delete entry</button></div><div class="manual-delete-confirm hidden" id="manual-delete-confirm"><p>Delete this manual entry? Its P&L and R will be removed from the account and calendar.</p><div><button class="button danger" data-delete-trade="${escapeHTML(t.id)}">Delete trade</button><button class="button secondary" data-cancel-delete="">Keep entry</button></div></div>`:''}`,'TRADE DETAILS');
+  showDrawer(`<div class="drawer-title"><h2>${escapeHTML(t.symbol)}</h2><span class="side-badge ${t.side==='short'?'short':''}">${t.side==='short'?'SHORT':'LONG'}</span><span class="badge">${t.source==='demo'?'EXAMPLE':'MANUAL'}</span></div><p class="drawer-subtitle">${fullDate(t.exit_time)} · ${time(t.exit_time)}</p><div class="drawer-pnl"><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong><p>Calculated from your risk, R:R, and selected result</p></div><div class="drawer-stats"><div class="drawer-stat"><span>Realized R-multiple</span><strong class="${tone(t.r_multiple)}">${rformat(t.r_multiple)}</strong></div><div class="drawer-stat"><span>Planned risk : reward</span><strong>1 : ${num(t.planned_rr)}</strong></div></div>${detailRow('Trade result',`<span class="${tone(t.pnl)}">${outcome}</span>`)}${detailRow('Chosen risk amount',usd(t.risk_amount))}${detailRow('Balance before',usd(t.balance_before))}${detailRow('Target reward',usd(t.risk_amount*t.planned_rr))}${detailRow('Trade date',fullDate(t.exit_time))}${detailRow('Time',time(t.exit_time))}${detailRow('Trading session',sessionChip(t.session))}${detailRow('Balance after',usd(t.balance_after))}${imageGallery(t.images)}${t.notes?`<div class="manual-notes"><span>YOUR NOTES</span><p>${escapeHTML(t.notes)}</p></div>`:''}<div class="trade-explanation">${t.risk_amount_input==null?'This historical entry keeps its original calculation. Editing and saving records a fixed dollar amount.':'This entry keeps the dollar amount you chose.'} A win earns the amount × R:R; a loss loses that amount. Balances follow your trade dates.</div>${state.data.is_owner?`<div class="manual-entry-actions"><button class="button secondary" data-edit-trade="${escapeHTML(t.id)}">${icon('sliders')}Edit trade</button><button class="text-button delete-entry-button" data-show-delete="${escapeHTML(t.id)}">Delete entry</button></div><div class="manual-delete-confirm hidden" id="manual-delete-confirm"><p>Delete this manual entry? Its P&L and R will be removed from the account and calendar.</p><div><button class="button danger" data-delete-trade="${escapeHTML(t.id)}">Delete trade</button><button class="button secondary" data-cancel-delete="">Keep entry</button></div></div>`:''}`,'TRADE DETAILS');
 }
 async function refreshAfterManual(handle,month){state.handle=handle;state.month=month;state.range='month';state.filter='all';state.search='';state.sessionFilter='all';$('#journal-session').value='all';$('#trade-search').value='';$$('[data-filter]').forEach(button=>button.classList.toggle('active',button.dataset.filter==='all'));await loadState();await loadAccount();if(state.view==='backtest')setView('overview');}
 
@@ -399,7 +405,7 @@ document.addEventListener('click',async event=>{
   if(event.target.closest('[data-auth-logout]')){await signOut();return;}
   const showPassword=event.target.closest('[data-toggle-password]');if(showPassword){const field=document.getElementById(showPassword.dataset.togglePassword);field.type=field.type==='password'?'text':'password';showPassword.textContent=field.type==='password'?'Show':'Hide';showPassword.setAttribute('aria-label',field.type==='password'?'Show password':'Hide password');return;}
 
-  if(event.target.closest('[data-copy-profile]')){try{await navigator.clipboard.writeText(`${location.origin}/?profile=${encodeURIComponent(state.handle)}`);toast('Public profile link copied.');}catch{toast('Copy the profile URL from your address bar.');}return;}
+  if(event.target.closest('[data-copy-profile]')){try{await navigator.clipboard.writeText(`${['localhost','127.0.0.1','::1','[::1]'].includes(location.hostname)?location.origin:'https://genesis-journal-pau.vercel.app'}/?profile=${encodeURIComponent(state.handle)}`);toast('Public profile link copied.');}catch{toast('Copy the profile URL from your address bar.');}return;}
   const removePending=event.target.closest('[data-remove-pending]');if(removePending){const index=Number(removePending.dataset.removePending);URL.revokeObjectURL(pendingImages[index].url);pendingImages.splice(index,1);renderManualImages();return;}
   const removeImage=event.target.closest('[data-remove-image]');if(removeImage){removeImage.disabled=true;try{await api('/api/images/delete',{image_id:removeImage.dataset.removeImage});manualImages=manualImages.filter(image=>image.id!==removeImage.dataset.removeImage);await loadState();await loadAccount();renderManualImages();toast('Image removed.');}catch(error){removeImage.disabled=false;toast(error.message);}return;}
   const addTrade=event.target.closest('[data-add-trade]');if(addTrade){openManualForm(addTrade.dataset.addTrade);return;}
@@ -461,7 +467,7 @@ $('#close-manual-dialog').addEventListener('click',()=>$('#manual-trade-dialog')
 $('#cancel-manual-dialog').addEventListener('click',()=>$('#manual-trade-dialog').close());
 $('#manual-trade-form').addEventListener('submit',async event=>{
   event.preventDefault();const form=event.target,button=form.querySelector('[type=submit]'),errorBox=$('#manual-error');errorBox.classList.add('hidden');button.disabled=true;
-  const payload=Object.fromEntries(new FormData(form));payload.risk_percent=Number(payload.risk_percent);payload.planned_rr=Number(payload.planned_rr);payload.revision=state.data.profile.revision;
+  const payload=Object.fromEntries(new FormData(form));payload.risk_amount=Number(payload.risk_amount);payload.planned_rr=Number(payload.planned_rr);payload.revision=state.data.profile.revision;
   const editing=Boolean(manualEditId);if(editing)payload.trade_id=manualEditId;
   try{
     $('#manual-save-label').textContent='Saving trade…';
@@ -481,7 +487,7 @@ $('#manual-trade-form').addEventListener('submit',async event=>{
 $('#close-profile-dialog').addEventListener('click',()=>$('#profile-dialog').close());
 $('#profile-form').addEventListener('submit',async event=>{
   event.preventDefault();const form=event.target,button=form.querySelector('[type=submit]');button.disabled=true;$('#profile-error').classList.add('hidden');
-  const payload=Object.fromEntries(new FormData(form));payload.starting_balance=Number(payload.starting_balance);payload.risk_percent=Number(payload.risk_percent);payload.is_public=form.elements.namedItem('is_public').checked;if(state.ownProfile)payload.revision=state.ownProfile.revision;
+  const payload=Object.fromEntries(new FormData(form));payload.starting_balance=Number(payload.starting_balance);payload.is_public=form.elements.namedItem('is_public').checked;if(state.ownProfile)payload.revision=state.ownProfile.revision;
   try{const result=await api('/api/profile',payload);state.ownProfile=result.profile;state.handle=result.profile.handle;await loadState();await loadAccount();$('#profile-dialog').close();setView('overview');toast('Profile saved. Your balances are up to date.');}catch(error){$('#profile-error').textContent=error.message;$('#profile-error').classList.remove('hidden');}finally{button.disabled=false;}
 });
 function updateStrategyFields() { const sma=$('#strategy-select').value==='sma';$$('.sma-fields').forEach(el=>{el.classList.toggle('hidden',!sma);el.querySelectorAll('input').forEach(input=>input.disabled=!sma);});$('.rsi-field').classList.toggle('hidden',sma);$('.rsi-field input').disabled=sma;}

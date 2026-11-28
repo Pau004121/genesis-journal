@@ -9,8 +9,8 @@ The app, API requests, and images stay on this address while the existing databa
 ## Use the journal
 
 1. Open the app and create an account with a username and a 15–128 character password. No email or external sign-in is required. Save the recovery code shown after account creation; it is displayed only once.
-2. Create a profile, choose a starting balance, and set a default risk percentage. Choose whether your profile should be public.
-3. Add a trade with its date, time, trading session, instrument, direction, risk percentage, planned risk/reward, and win/loss/breakeven result.
+2. Create a profile, choose a starting balance, and choose whether your profile should be public.
+3. Add a trade with its date, time, trading session, instrument, direction, chosen risk amount in dollars, planned risk/reward, and win/loss/breakeven result.
 4. Optionally attach up to four PNG, JPEG, or WebP screenshots, up to 5 MB each. Images are private unless you select **Show new images on my public profile**. Notes always remain private.
 5. Explore your calendar, R-multiples, win rate, profit factor, drawdown, and detailed trade ledger. Community profiles are read-only to everyone except their owner.
 
@@ -34,17 +34,21 @@ For each journal entry, choose Asia, London, New York, overlap, Other, or Not se
 
 ## Balance and risk
 
-Each trade risks its saved percentage of the balance immediately before it. A $10,000 balance at 1% risks $100. A 1:2 win earns $200, leaving $10,200; the next 1% trade risks $102. A loss loses one unit of risk; breakeven records zero profit. Amounts settle to cents with decimal half-up rounding.
+Choose the dollar amount you want to risk on each trade. There is no profile default and no 10% limit for manual entries. You can risk any positive amount that fits the balance before that trade, including the full balance. Risking $300 at 1:2 earns $600 for a win, loses $300 for a loss, or records zero profit for breakeven. The next trade uses the separate amount you choose. Money settles to cents with decimal half-up rounding.
 
-Changing the starting balance, backdating a trade, editing an outcome, or deleting a trade replays later balances in chronological order. Same-time trades use creation order. Changing the default risk percentage affects new trades; existing trades retain their saved risk percentage, which you can edit individually.
+Changing the starting balance, backdating a trade, editing an outcome, or deleting a trade replays balances in chronological order. Same-time trades use creation order. Chosen dollar risks stay fixed instead of resizing with the account. If a change would leave another trade's chosen risk larger than its available balance, the change is rejected and the saved journal stays intact.
 
-Backtest studio supports SMA crossover and RSI mean reversion on clearly labelled synthetic samples or an OHLC CSV. Signals use completed candles and fill at the following open. Stops take priority when a bar touches both stop and target. Backtests are research results and do not modify your personal journal.
+Historical percentage-based entries keep their original calculations. Opening one in the edit form shows its current dollar risk; saving that form converts the entry to the chosen fixed amount. The profile no longer has a default risk setting.
+
+Backtest studio supports SMA crossover and RSI mean reversion on clearly labelled synthetic samples or an OHLC CSV. Its strategy risk-percentage setting is separate from manual journal entries. Signals use completed candles and fill at the following open. Stops take priority when a bar touches both stop and target. Backtests are research results and do not modify your personal journal.
 
 ## Source and hosting
 
 The browser interface is HTML, CSS, and JavaScript in `public/`. A Cloudflare-compatible JavaScript Worker serves it and provides the authenticated API. SQLite-compatible D1 stores profiles and trades; R2 stores chart images behind access checks. This backend provides cross-device saving and server-enforced ownership.
 
 GitHub hosts the source code. The Vercel deployment uses a fixed external rewrite to the Worker for every app path. This is a reverse proxy, so the browser keeps its Vercel address; there is no iframe or app redirect. No Vercel Function or second database is needed. `docs/index.html` is an optional GitHub Pages entry and is not the app backend.
+
+Older backend homepage links redirect to the Vercel app. Its proxy fetches `/index.html` directly, so the canonical homepage does not loop through that redirect. API and image paths remain available to the proxy.
 
 The backend's `PUBLIC_ORIGIN` is configured as `https://genesis-journal-pau.vercel.app`. A deployment at another address must configure its own exact HTTPS origin, with no path or trailing slash. Preview URLs are not implicitly trusted. Keep the backend deployment public so the reverse proxy can reach its password-based API.
 

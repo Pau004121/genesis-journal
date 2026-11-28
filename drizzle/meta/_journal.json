@@ -29,6 +29,13 @@
       "when": 1795857600000,
       "tag": "0003_password_auth",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795861200000,
+      "tag": "0004_cash_risk",
+      "breakpoints": true
     }
   ]
 }

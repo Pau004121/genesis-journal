@@ -43,6 +43,8 @@ export function multiplyCents(cents, factor, divisor = 1) {
 }
 
 export const roundMoney = value => moneyCents(value) / 100;
+const MAX_CASH_CENTS = 2 ** 52 - 1;
+export const MAX_CASH_RISK = MAX_CASH_CENTS / 100;
 const round = (value, digits = 3) => Number(value.toFixed(digits));
 
 function stamp(trade) {
@@ -120,19 +122,25 @@ export function replayTrades(profile, trades = []) {
   if (ordered.length) equity.push({date: ordered[0]._stamp.slice(0, 10) + 'T00:00:00', value: starting / 100});
   for (const input of ordered) {
     const { _stamp, ...trade } = input;
-    const riskPercent = finite(trade.risk_percent ?? defaultRisk, 'Risk percent', 0.01, 10);
+    const isCashRisk = trade.risk_amount_input !== null && trade.risk_amount_input !== undefined;
+    const riskPercent = isCashRisk ? null : finite(trade.risk_percent ?? defaultRisk, 'Risk percent', 0.01, 10);
     const rr = finite(trade.planned_rr, 'Planned R:R', 0.01, 100);
     const outcome = String(trade.outcome || '').toLowerCase();
     if (!['win', 'loss', 'breakeven'].includes(outcome)) throw new Error('Outcome must be win, loss, or breakeven.');
-    const risk = cash > 0 ? multiplyCents(cash, riskPercent, 100) : 0;
+    if (isCashRisk && (typeof trade.risk_amount_input === 'boolean' || typeof trade.risk_amount_input === 'object'))
+      throw new Error('Risk amount must be a positive dollar amount.');
+    const risk = isCashRisk ? moneyCents(finite(trade.risk_amount_input, 'Risk amount', 0.01, MAX_CASH_RISK))
+      : cash > 0 ? multiplyCents(cash, riskPercent, 100) : 0;
+    if (isCashRisk && risk > cash) throw new Error(`Risk amount exceeds the available balance before the trade on ${_stamp.slice(0, 10)}. Choose a smaller amount or adjust earlier trades.`);
     const pnl = outcome === 'win' ? multiplyCents(risk, rr) : outcome === 'loss' ? -risk : 0;
     const before = cash;
     cash += pnl;
-    if (!Number.isSafeInteger(cash)) throw new Error('Balance exceeds the supported money range.');
+    if (!Number.isSafeInteger(cash) || (isCashRisk && Math.abs(cash) > MAX_CASH_CENTS)) throw new Error('Balance exceeds the supported money range.');
     const side = ({buy: 'long', sell: 'short'})[trade.side] || trade.side || 'long';
     const row = { ...trade, source: trade.source || 'manual', outcome, side,
       date: _stamp.slice(0, 10), time: _stamp.slice(11, 16),
-      risk_percent: riskPercent, planned_rr: rr, risk_amount: risk / 100, pnl: pnl / 100,
+      risk_percent: riskPercent, risk_amount_input: isCashRisk ? risk / 100 : null,
+      planned_rr: rr, risk_amount: risk / 100, pnl: pnl / 100,
       r_multiple: risk ? round(pnl / risk, 4) : 0,
       balance_before: before / 100, balance_after: cash / 100,
       entry_time: _stamp, exit_time: _stamp,

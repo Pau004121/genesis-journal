@@ -22,7 +22,9 @@ Append-only migration `0003_password_auth.sql` adds `auth_credentials`, `auth_se
 
 `vercel.json` externally rewrites every app path to one fixed HTTPS Worker origin. An explicit root rule serves the upstream `/index.html`; the remaining paths use the catch-all rule. The browser's URL remains on Vercel; requests are neither framed nor redirected to the backend. HTML, JavaScript, API endpoints, CSV responses, and gated images share this route. There is no Node or Edge proxy Function and no application data is persisted by the routing layer. The existing D1/R2 bindings remain the sole journal and image stores.
 
-Dependency installation and the build command are disabled for Vercel. Its output directory is the intentionally empty `vercel-public/`, because static files take precedence over rewrites. The backend's own build and deployment continue separately. The destination is fixed in configuration, not accepted from a query parameter or user header. External rewrite caching is disabled and responses use `Cache-Control: no-store`.
+Dependency installation and the build command are disabled for Vercel. Its output directory is the intentionally empty `vercel-public/`, because static files take precedence over rewrites. The backend's own build and deployment continue separately. The destination is fixed in configuration, not accepted from a query parameter or user header. Rewrite caching is disabled by the catch-all header rule; authenticated API responses use `Cache-Control: no-store`, while public HTML is revalidated with `no-cache`.
+
+The old backend origin redirects only root-path `GET` and `HEAD` requests to configured `PUBLIC_ORIGIN`, using HTTP 308 and preserving the query string. It does not redirect `/index.html`, assets, API requests, or image requests. Vercel's explicit root rewrite targets `/index.html`, so it cannot enter a redirect loop. No redirect is applied without a valid configured public origin or when the request already uses that origin. The redirect is uncached; public HTML uses revalidation and authenticated API responses remain `no-store`.
 
 Set the Worker environment variable `PUBLIC_ORIGIN` to the exact production Vercel HTTPS origin, such as `https://your-project.vercel.app`. The shared origin helper accepts that configured origin in addition to the request's own origin; it does not accept arbitrary subdomains, paths, preview URLs, forwarded hosts, or `null` origins. Browser Origin is preserved across the proxy, and write requests still require the normal fetch-site and content/body checks. An allowed Origin never grants identity.
 
@@ -38,11 +40,15 @@ Journal JSON mutations require the same Origin as the site and a body no larger 
 
 ## Stored data and accounting
 
-`profiles` stores the owner key, unique handle, display name, bio, starting balance, default risk percentage, visibility, and revision. `trades` stores separate rows of original journal inputs. There is no embedded JSON trade list and no imported local Python database.
+`profiles` stores the owner key, unique handle, display name, bio, starting balance, visibility, and revision. Its old `risk_percent` column remains an internal compatibility value: profile edits preserve it and new profiles initialize it to one. There is no configurable profile-wide risk default. `trades` stores separate rows of original journal inputs. There is no embedded JSON trade list and no imported local Python database.
 
-For each chronological trade, cash risk is the current balance × that trade's risk percentage. A win adds cash risk × planned reward, a loss subtracts cash risk, and breakeven leaves the balance unchanged. Money settles to cents using decimal half-up rounding. Realized R uses the settled P&L divided by the cash risk. Date/time, creation time, then trade ID determine the replay order.
+New manual entries store their chosen dollar risk in nullable `risk_amount_input`. When present, replay uses that fixed amount; a win adds risk × planned reward, a loss subtracts risk, and breakeven leaves cash unchanged. Money settles to cents using decimal half-up rounding. Realized R uses the settled P&L divided by cash risk. Date/time, creation time, then trade ID determine replay order.
 
-Editing a historical trade or starting balance replays the complete ledger, so later risks and balances update automatically. Editing the profile's default risk changes only future entries: every saved trade snapshots its own percentage. Unknown execution prices, stops, targets, and quantities remain `null` and export as empty CSV fields. Entries that would round risk or a winning result to zero are rejected.
+Migration `0004_cash_risk.sql` only adds the nullable column. Existing entries receive `null` and continue using their captured percentage of the pre-trade balance. Their risk, P&L, and R are not rewritten by migration. Mixed journals replay both modes together: new cash inputs stay fixed while old percentage inputs keep their original compounding behavior. A partial API edit without risk fields preserves the entry's current mode. The browser explicitly supplies a cash amount when saving its edit form, converting an old percentage entry to cash mode.
+
+Editing history or starting balance replays the complete candidate ledger before saving. Fixed dollar risks are never automatically scaled. Each fixed cash risk must be at least $0.01 and no larger than the balance immediately before that trade; using 100% is valid. A change that makes a later trade unfunded is rejected atomically. New cash-mode balances also enforce an exact-cent representation bound of `2^52 - 1` cents; this is a technical accounting bound, not a percentage risk limit. Unknown execution prices, stops, targets, and quantities remain `null` and export as empty CSV fields. Entries that would round risk or a winning result to zero are rejected.
+
+Backtest strategy configuration still uses its own percentage risk controls. Those research results are separate from manual cash-risk journals and do not modify saved trade inputs.
 
 Monthly results use exit date, with their curve beginning at the month's opening balance. A profile balance includes all saved trades. Month summaries, daily totals, equity points, and lifetime summaries are all derived from the same replay.
 
@@ -52,12 +58,14 @@ Monthly results use exit date, with their curve beginning at the month's opening
 - `GET /api/profiles`: `{profiles: publicSummaries[]}`.
 - `GET /api/profile?handle=slug&month=YYYY-MM`: `{profile, summary, lifetime_summary, trades, daily, equity, months, selected_month, is_owner}`.
 - `GET /api/trades.csv?handle=slug&month=YYYY-MM`: selected-month CSV, with notes only for the owner.
-- `POST /api/profile`: creates or updates `{display_name, handle, bio, starting_balance, risk_percent, is_public}`. Returns `{profile, revision}`.
-- `POST /api/trades`: adds `{date, time, session, symbol, side, planned_rr, risk_percent, outcome, notes}`. Returns `{profile, trade, month, revision}`.
+- `POST /api/profile`: creates or updates `{display_name, handle, bio, starting_balance, is_public}`. Returns `{profile, revision}`. A supplied `risk_percent` cannot change the internal legacy value.
+- `POST /api/trades`: adds `{date, time, session, symbol, side, planned_rr, risk_amount, outcome, notes}`. Returns `{profile, trade, month, revision}`. The server stores `risk_amount` as `risk_amount_input` and derives the settled `risk_amount`, P&L, R, and balance fields.
 - `POST /api/trades/update`: accepts `trade_id` and changed fields; omitted fields are preserved.
 - `POST /api/trades/delete`: accepts `trade_id`; returns the removed trade and updated profile.
 
 All mutation bodies may include `revision`. A stale revision returns 409 with a refresh instruction. Without one, safe independent changes retry against the newest profile revision.
+
+For compatibility, an explicit `risk_percent` instead of `risk_amount` uses the old captured-percentage mode. The current browser does not send that field for manual entries. A new entry without either risk field is rejected. CSV contains both `risk_amount_input` and derived `risk_amount`; percentage-mode input is blank, while cash-mode `risk_percent` is blank.
 
 ## Password authentication API
 
@@ -72,7 +80,7 @@ All routes below use same-origin `POST` with JSON. Usernames contain 3–30 case
 
 These routes cannot assign an owner from request JSON. Sensitive credential changes have their own authentication-version compare-and-swap, separate from journal revision numbers. Password reset and session revocation run in one atomic D1 batch. Recovery-code regeneration does not change journal records or balances.
 
-Profile starting balance is $100–$100,000,000; risk is 0.01%–10%; planned R:R is 0.01–100. Names are limited to 60 characters, bios to 500, tickers to 20, and notes to 2,000. Handles contain 3–30 lowercase letters, numbers, or hyphens. Dates must be valid and no later than 2100-12-31. Each journal supports up to 5,000 entries.
+Profile starting balance is $100–$100,000,000; manual cash risk is positive, settled to cents, and limited by available pre-trade cash; planned R:R is 0.01–100. The 0.01%–10% range applies only to legacy percentage inputs and strategy backtests. Names are limited to 60 characters, bios to 500, tickers to 20, and notes to 2,000. Handles contain 3–30 lowercase letters, numbers, or hyphens. Dates must be valid and no later than 2100-12-31. Each journal supports up to 5,000 entries.
 
 Each trade retains its chosen date, time, and session. Session values are `asia`, `london`, `new_york`, `overlap`, `other`, or `unspecified`; an omitted value defaults to `unspecified`, and partial edits preserve the saved value. Sessions are journal labels and do not alter risk, P&L, or replay order. CSV includes session immediately after entry/exit timestamps. Append-only migration `0002_trade_sessions.sql` adds a constant default for existing trades without modifying earlier migrations or financial inputs.
 
@@ -102,4 +110,4 @@ Append-only, schema-only migrations live in `drizzle/`, tracked by `drizzle/meta
 node --test tests/api.test.mjs tests/domain.test.mjs
 ```
 
-Tests use Node's native SQLite through a local D1-compatible adapter. They cover visitor identities, anonymous/public/private visibility, private notes, owner-only edits, CSRF, body/input bounds, handle uniqueness, percentage compounding, backdated replay, starting-balance changes, future-only default risk, stale revisions, concurrent additions, and CSV exports. Authentication tests additionally exercise registration, password sessions, recovery, revocation, rate limits, and ownership preservation.
+Tests use Node's native SQLite through a local D1-compatible adapter. They cover visitor identities, anonymous/public/private visibility, private notes, owner-only edits, CSRF, body/input bounds, handle uniqueness, legacy percentage compounding, fixed cash risk, mixed-mode and backdated replay, starting-balance changes, unfunded-history rejection, stale revisions, concurrent additions, and CSV exports. Authentication tests additionally exercise registration, password sessions, recovery, revocation, rate limits, and ownership preservation. Worker integration tests also cover canonical-root redirects and proxy paths that must stay redirect-free.

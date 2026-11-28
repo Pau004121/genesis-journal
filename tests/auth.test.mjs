@@ -45,7 +45,7 @@ async function fixture(t) {
     };
   }
   const profile = {display_name: 'Alice', handle: 'alice', starting_balance: 10000, risk_percent: 1, is_public: false};
-  const trade = {date: '2026-11-28', time: '12:30', session: 'london', symbol: 'EURUSD', side: 'long', planned_rr: 2, outcome: 'win'};
+  const trade = {date: '2026-11-28', time: '12:30', session: 'london', symbol: 'EURUSD', side: 'long', risk_amount: 100, planned_rr: 2, outcome: 'win'};
   return {DB, BUCKET, client, profile, trade};
 }
 

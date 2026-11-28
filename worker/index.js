@@ -2,7 +2,7 @@ import { ASSETS } from './assets.generated.js';
 import { handleApi } from './api.js';
 import { getDemoDetail } from './demo.js';
 import { runBacktest, parseCsv } from './backtest.js';
-import { isAllowedOrigin } from './origin.js';
+import { isAllowedOrigin, configuredPublicOrigin } from './origin.js';
 
 const JSON_HEADERS={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
 async function boundedText(request,limit){
@@ -17,6 +17,12 @@ export default {
   async fetch(request,env,ctx){
     const url=new URL(request.url);
     try{
+      // The public homepage lives on the canonical host. Vercel proxies its
+      // homepage to /index.html, which stays accessible here without a redirect.
+      const publicOrigin=configuredPublicOrigin(env);
+      if(url.pathname==='/'&&['GET','HEAD'].includes(request.method)&&publicOrigin&&url.origin!==publicOrigin){
+        return new Response(null,{status:308,headers:{Location:publicOrigin+'/'+url.search,'Cache-Control':'no-store'}});
+      }
       if(url.pathname==='/api/demo'&&request.method==='GET'){
         const month=url.searchParams.get('month')||new Date().toISOString().slice(0,7);
         if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))return Response.json({error:'Choose a valid month.'},{status:400,headers:JSON_HEADERS});

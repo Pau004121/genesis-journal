@@ -70,3 +70,49 @@ test('input validation rejects impossible dates and invalid risk/RR', () => {
   assert.throws(()=>replayTrades(profile,[trade('a','2026-02-01','other')]),/Outcome/);
   assert.equal(replayTrades(profile,[trade('a','2026-02-01','win',{planned_rr:100})]).summary.net_profit,10000);
 });
+
+test('chosen dollar risk stays fixed when cash balances or starting balance change', () => {
+  const rows = [trade('a', '2026-01-01', 'win', {risk_amount_input: 250}),
+    trade('b', '2026-02-01', 'loss', {risk_amount_input: 500})];
+  const original = replayTrades(profile, rows);
+  const changed = replayTrades({...profile, starting_balance: 20000}, rows);
+  assert.deepEqual(original.trades.map(row => [row.risk_amount_input, row.risk_amount, row.risk_percent, row.pnl]),
+    [[250, 250, null, 500], [500, 500, null, -500]]);
+  assert.deepEqual(changed.trades.map(row => [row.risk_amount, row.pnl]), [[250, 500], [500, -500]]);
+  assert.equal(original.final_balance, 10000);
+  assert.equal(changed.final_balance, 20000);
+});
+
+test('cash risk has no ten percent cap, supports all available cash, and blocks unaffordable later trades', () => {
+  const large = replayTrades(profile, [trade('a', '2026-01-01', 'win', {risk_amount_input: 5000})]);
+  assert.equal(large.trades[0].pnl, 10000);
+  const allCash = trade('a', '2026-01-01', 'loss', {risk_amount_input: 10000});
+  assert.equal(replayTrades(profile, [allCash]).final_balance, 0);
+  assert.throws(() => replayTrades(profile, [allCash, trade('b', '2026-01-02', 'win', {risk_amount_input: 0.01})]), /available balance/);
+  assert.throws(() => replayTrades(profile, [trade('a', '2026-01-01', 'win', {risk_amount_input: 10000.01})]), /available balance/);
+});
+
+test('mixed legacy percentages and fixed cash risk replay independently without mistaking derived amounts for inputs', () => {
+  const rows = [trade('a', '2026-01-01', 'win', {risk_amount_input: 500}),
+    trade('b', '2026-01-02', 'loss', {risk_amount_input: null, risk_amount: 9999}),
+    trade('c', '2026-01-03', 'loss', {risk_amount_input: 700})];
+  const original = replayTrades(profile, rows);
+  assert.deepEqual(original.trades.map(row => [row.risk_amount_input, row.risk_amount, row.pnl]),
+    [[500, 500, 1000], [null, 110, -110], [700, 700, -700]]);
+  assert.equal(original.final_balance, 10190);
+  const changed = replayTrades({...profile, starting_balance: 20000}, rows);
+  assert.deepEqual(changed.trades.map(row => row.risk_amount), [500, 210, 700]);
+  assert.equal(changed.final_balance, 20090);
+});
+
+test('cash amount and reward settle to exact cents and reject invalid or imprecise money ranges', () => {
+  const result = replayTrades({starting_balance: 100}, [trade('a', '2026-01-01', 'win', {risk_amount_input: 0.29, planned_rr: 0.5})]);
+  assert.equal(result.trades[0].pnl, 0.15);
+  assert.equal(result.final_balance, 100.15);
+  for (const amount of [0, -1, true, Infinity, 1e20])
+    assert.throws(() => replayTrades(profile, [trade('a', '2026-01-01', 'win', {risk_amount_input: amount})]), /Risk amount/);
+  const huge = [trade('a', '2026-01-01', 'win', {risk_amount_input: 100000000, planned_rr: 100}),
+    trade('b', '2026-01-02', 'win', {risk_amount_input: 10100000000, planned_rr: 100}),
+    trade('c', '2026-01-03', 'win', {risk_amount_input: 1020100000000, planned_rr: 80})];
+  assert.throws(() => replayTrades({starting_balance: 100000000}, huge), /supported money range/);
+});

@@ -53,3 +53,31 @@ test('bundled backtest accepts only the exact configured front-door origin with 
   assert.equal((await worker.fetch(request(publicOrigin,{'Sec-Fetch-Site':'cross-site'}),{PUBLIC_ORIGIN:publicOrigin})).status,403);
   assert.equal((await worker.fetch(request(),{PUBLIC_ORIGIN:publicOrigin+'/path'})).status,403);
 });
+
+test('legacy root GET and HEAD redirect to the public host and preserve the query',async()=>{
+  const publicOrigin='https://genesis-example.vercel.app';
+  for(const method of ['GET','HEAD']){
+    const response=await worker.fetch(new Request(origin+'/?profile=alice&month=2026-11',{method}),{PUBLIC_ORIGIN:publicOrigin});
+    assert.equal(response.status,308);assert.equal(response.headers.get('location'),publicOrigin+'/?profile=alice&month=2026-11');
+    assert.match(response.headers.get('cache-control')||'',/no-store/);assert.equal(await response.text(),'');
+  }
+});
+
+test('upstream index and assets remain accessible for Vercel proxy without a redirect loop',async()=>{
+  const env={PUBLIC_ORIGIN:'https://genesis-example.vercel.app'};
+  for(const [path,type] of [['/index.html?profile=alice','text/html'],['/app.js','text/javascript']]){
+    const response=await worker.fetch(new Request(origin+path),env);
+    assert.equal(response.status,200);assert.equal(response.headers.get('location'),null);assert.ok(response.headers.get('content-type').startsWith(type));
+  }
+  const api=await worker.fetch(new Request(origin+'/api/demo?month=2026-11'),env);
+  assert.equal(api.status,200);assert.equal(api.headers.get('location'),null);assert.equal((await api.json()).selected_month,'2026-11');
+});
+
+test('local, invalid-config and already-canonical roots render without redirecting',async()=>{
+  for(const env of [{},{PUBLIC_ORIGIN:origin},{PUBLIC_ORIGIN:'https://genesis-example.vercel.app/path'}]){
+    const response=await worker.fetch(new Request(origin+'/'),env);
+    assert.equal(response.status,200);assert.equal(response.headers.get('location'),null);assert.match(response.headers.get('content-type'),/text\/html/);
+  }
+  const post=await worker.fetch(new Request(origin+'/',{method:'POST',body:'{}'}),{PUBLIC_ORIGIN:'https://genesis-example.vercel.app'});
+  assert.equal(post.status,405);assert.equal(post.headers.get('location'),null);
+});
