@@ -4,9 +4,9 @@
 
 ## Identity and privacy
 
-Visitors can create a username/password account without email or ChatGPT. `worker/auth.js` verifies password sessions on the server. Optional ChatGPT sign-in remains available through Sites. Identity resolution prefers a valid password session and otherwise accepts the platform's trusted `oai-authenticated-user-id` header. Browser-submitted owner IDs, usernames, or profile IDs never establish authorization. Email is neither required, stored, nor returned. A public site can be browsed anonymously; journal changes require an authenticated owner.
+Visitors create a username/password account without email or an external identity provider. `worker/auth.js` verifies password sessions on the server. Only a valid, unexpired, version-matched opaque session establishes identity. Browser-submitted owner IDs, usernames, profile IDs, or hosting-platform identity headers never establish authorization. Email is neither required, stored, nor returned. A public site can be browsed anonymously; journal changes require an authenticated owner.
 
-The optional ChatGPT path uses a normal top-level anchor to `/signin-with-chatgpt?return_to=%2F`; Dispatch handles sign-in and callbacks. Identity headers must never be synthesized by production browser code or accepted from untrusted clients at a self-hosted edge. When a ChatGPT visitor adds password credentials, the credential record uses the existing owner key, preserving their profile, trades, and images. Accounts are not merged by matching a public handle or display name. Local ChatGPT test identities are handled only by the separate local adapter, excluded from production builds.
+There is no provider sign-in route, header fallback, or account linking by a claimed public handle. New registration generates a stable owner key on the server. Existing password credentials retain their owner key and associated profiles, trades, and images. Public display names and profile handles are independent of authorization.
 
 Passwords contain 15–128 characters and are not trimmed. Each password uses a random salt and scrypt with `N=16384`, `r=8`, `p=5`, and a 32-byte derived key. This is one of the memory/CPU tradeoffs documented in the [OWASP password storage guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). Only password hashes and salts are stored, never plaintext passwords.
 
@@ -17,6 +17,20 @@ Registration returns a random 256-bit recovery code once. The formatted code is 
 Authentication endpoints enforce persistent per-IP and per-username rate limits in 15-minute windows before expensive hashing, including attempts for nonexistent accounts. Password login performs a dummy derivation for unknown usernames. At most two password derivations run concurrently within one Worker isolate. Password login/recovery return generic credential errors. Cookie state is verified server-side; authentication secrets never use localStorage. All authentication mutations require same-origin requests and JSON bodies bounded to 8 KB. Authentication responses use `Cache-Control: no-store`.
 
 Append-only migration `0003_password_auth.sql` adds `auth_credentials`, `auth_sessions`, and `auth_rate_limits`. It neither changes existing owner keys nor copies or rewrites profiles and trades. Credential records store salt/hash, hashed recovery code, and an authentication version. Session expiry and rate-limit cleanup are bounded during authentication requests. Rate-limit keys hash the action and account/IP label instead of storing raw IP addresses.
+
+## Vercel front door
+
+`vercel.json` externally rewrites every app path to one fixed HTTPS Worker origin. The browser's URL remains on Vercel; requests are neither framed nor redirected to the backend. HTML, JavaScript, API endpoints, CSV responses, and gated images share this route. There is no Node or Edge proxy Function and no application data is persisted by the routing layer. The existing D1/R2 bindings remain the sole journal and image stores.
+
+Dependency installation and the build command are disabled for Vercel. Its output directory is the intentionally empty `vercel-public/`, because static files take precedence over rewrites. The backend's own build and deployment continue separately. The destination is fixed in configuration, not accepted from a query parameter or user header. External rewrite caching is disabled and responses use `Cache-Control: no-store`.
+
+Set the Worker environment variable `PUBLIC_ORIGIN` to the exact production Vercel HTTPS origin, such as `https://your-project.vercel.app`. The shared origin helper accepts that configured origin in addition to the request's own origin; it does not accept arbitrary subdomains, paths, preview URLs, forwarded hosts, or `null` origins. Browser Origin is preserved across the proxy, and write requests still require the normal fetch-site and content/body checks. An allowed Origin never grants identity.
+
+The host-only `__Host-genesis_session` cookie has no Domain attribute, so the browser stores it for the Vercel host that delivers the response. Subsequent same-origin requests forward the cookie through the rewrite. Cookie contents remain opaque and are verified only by the backend. Verify cookie forwarding and clearing on the deployed front door, for example with an anonymous logout request and its expired Set-Cookie response.
+
+The backend sees the proxy's network address rather than a reliable per-visitor Cloudflare IP. Requests whose Origin exactly matches configured `PUBLIC_ORIGIN` use a deliberate shared IP budget of 120 authentication attempts per 15 minutes. Per-account limits remain eight logins and five register/reset attempts per window, and the two-KDF concurrency cap remains active. This Origin-based budget adjustment grants no identity; the server does not trust arbitrary forwarded client-IP headers.
+
+Vercel documents external rewrites separately from Function execution. This setup therefore avoids introducing the Hobby Function payload cap into the app's existing 5 MB image and 12 MB research-request paths. Deployment verification must still exercise actual upload and response sizes at the public front door. See [external rewrites](https://vercel.com/docs/routing/rewrites), [configuration and filesystem precedence](https://vercel.com/docs/project-configuration/vercel-json), and [Function limits](https://vercel.com/docs/functions/limitations).
 
 Each visitor can own one profile. Public profile lists contain only public profiles. Private journals return 404 to other visitors. Public trade details and CSV exports omit notes; owner views include them. Stable authentication IDs and email addresses never appear in API responses. A submitted owner ID, profile ID, or account ID cannot grant permission: writes infer the profile from request identity, and trade updates/deletes are restricted to that profile.
 
@@ -34,7 +48,7 @@ Monthly results use exit date, with their curve beginning at the month's opening
 
 ## API contract
 
-- `GET /api/session`: `{user: {signed_in: true, auth_method: "password"|"chatgpt", username?, has_password}|null, profile: ownProfile|null}`.
+- `GET /api/session`: `{user: {signed_in: true, auth_method: "password", username, has_password: true}|null, profile: ownProfile|null}`.
 - `GET /api/profiles`: `{profiles: publicSummaries[]}`.
 - `GET /api/profile?handle=slug&month=YYYY-MM`: `{profile, summary, lifetime_summary, trades, daily, equity, months, selected_month, is_owner}`.
 - `GET /api/trades.csv?handle=slug&month=YYYY-MM`: selected-month CSV, with notes only for the owner.
@@ -49,10 +63,10 @@ All mutation bodies may include `revision`. A stale revision returns 409 with a 
 
 All routes below use same-origin `POST` with JSON. Usernames contain 3–30 case-insensitive letters, numbers, or hyphens and must start and end with a letter or number. Login names are separate from public profile handles.
 
-- `/api/auth/register`: `{username, password}`; returns HTTP 201 `{user, recovery_code}` and a session cookie. For an authenticated ChatGPT owner without password credentials, registration links to that same owner; otherwise it creates a fresh owner. Existing password accounts cannot register another username through this route.
+- `/api/auth/register`: `{username, password}`; returns HTTP 201 `{user, recovery_code}` and a session cookie for a fresh server-generated owner. Existing password accounts cannot register another username through this route.
 - `/api/auth/login`: `{username, password}`; returns `{user}` and a new session cookie. Failed credentials return the same 401 message. Issuing a session checks that the verified password hash and authentication version are still current, preventing a concurrent password reset from creating a session from an old password.
-- `/api/auth/reset`: `{username, recovery_code, password}`; returns `{recovery_code, chatgpt_signout}` after a successful reset, clears the password cookie, and requires a new sign-in. A code consumed by a concurrent reset cannot be reused.
-- `/api/auth/logout`: `{}`; removes the presented password session, clears its cookie, and returns `{ok: true, chatgpt_signout}`. When the optional ChatGPT identity is also active, the browser follows the platform's sign-out route.
+- `/api/auth/reset`: `{username, recovery_code, password}`; returns `{recovery_code}` after a successful reset, clears the password cookie, and requires a new sign-in. A code consumed by a concurrent reset cannot be reused.
+- `/api/auth/logout`: `{}`; removes the presented password session, clears its cookie, and returns `{ok: true}`.
 - `/api/auth/change-password`: `{current_password, password}`; requires an authenticated owner and the current password. It advances the credential version, revokes prior password sessions, and issues a replacement session for this browser. The saved recovery code remains valid until separately replaced or used for recovery.
 - `/api/auth/recovery-code`: `{password}`; requires the current password and returns a replacement `{recovery_code}` once. A compare-and-swap prevents concurrent code changes from silently overwriting one another.
 

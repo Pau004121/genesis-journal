@@ -86,7 +86,7 @@ test('password spaces are preserved; username normalization, neutral login error
   assert.equal(login.status, 200);
   const loggedOutCookie = other.cookie;
   const logout = await other.request('/api/auth/logout', {});
-  assert.equal(logout.status, 200); assert.equal(logout.body.chatgpt_signout, false);
+  assert.equal(logout.status, 200); assert.deepEqual(logout.body, {ok: true});
   assert.match(logout.setCookie, /Max-Age=0/);
   other.cookie = loggedOutCookie;
   assert.equal((await other.request('/api/session')).body.user, null);
@@ -180,25 +180,47 @@ test('recovery rotation requires current password and invalidates the prior code
   assert.equal((await f.client().request('/api/auth/reset', {username: 'alice', recovery_code: rotated.body.recovery_code, password: NEW_PASSWORD})).status, 200);
 });
 
-test('adding credentials to a ChatGPT owner preserves their profile and journal, with cookie precedence', async t => {
-  const f = await fixture(t); const legacy = f.client({platform: 'sites-user-alice'});
-  const profile = await legacy.request('/api/profile', f.profile);
-  await legacy.request('/api/trades', f.trade);
-  assert.equal((await legacy.request('/api/session')).body.user.auth_method, 'chatgpt');
-  const registration = await legacy.request('/api/auth/register', {username: 'alice', password: PASSWORD});
-  assert.equal(registration.status, 201, JSON.stringify(registration.body));
-  assert.equal((await f.DB.prepare('SELECT owner_id FROM auth_credentials').first()).owner_id, 'sites-user-alice');
-  const session = await legacy.request('/api/session');
-  assert.equal(session.body.user.auth_method, 'password');
-  assert.equal(session.body.profile.id, profile.body.profile.id);
-  assert.equal(session.body.profile.balance, 10200);
-  const anotherBrowser = f.client();
-  await anotherBrowser.request('/api/auth/login', {username: 'alice', password: PASSWORD});
-  assert.equal((await anotherBrowser.request('/api/session')).body.profile.id, profile.body.profile.id);
-  const logout = await legacy.request('/api/auth/logout', {});
-  assert.equal(logout.body.chatgpt_signout, true);
-  const fallback = await legacy.request('/api/session');
-  assert.equal(fallback.body.user.auth_method, 'chatgpt'); assert.equal(fallback.body.user.has_password, true);
+test('existing credentials linked to legacy owner IDs preserve journals through password login only', async t => {
+  const f = await fixture(t); const original = f.client();
+  await original.request('/api/auth/register', {username: 'alice', password: PASSWORD});
+  // Model a credential already linked before platform login was removed.
+  await f.DB.prepare('UPDATE auth_credentials SET owner_id = ? WHERE username = ?').bind('sites-user-alice', 'alice').run();
+  const profile = await original.request('/api/profile', f.profile);
+  await original.request('/api/trades', f.trade);
+  assert.equal((await original.request('/api/session')).body.profile.balance, 10200);
+  const browser = f.client({platform: 'sites-user-alice'});
+  assert.equal((await browser.request('/api/session')).body.user, null);
+  assert.equal((await browser.request('/api/profile', f.profile)).status, 401);
+  await browser.request('/api/auth/login', {username: 'alice', password: PASSWORD});
+  const restored = await browser.request('/api/session');
+  assert.equal(restored.body.user.auth_method, 'password');
+  assert.equal(restored.body.profile.id, profile.body.profile.id);
+  assert.equal(restored.body.profile.balance, 10200);
+  const logout = await browser.request('/api/auth/logout', {});
+  assert.deepEqual(logout.body, {ok: true});
+  assert.equal((await browser.request('/api/session')).body.user, null);
+  assert.equal((await browser.request('/api/trades', f.trade)).status, 401);
+  const attacker = f.client({platform: 'sites-user-alice'});
+  const registration = await attacker.request('/api/auth/register', {username: 'other-user', password: NEW_PASSWORD});
+  assert.equal(registration.status, 201);
+  const newOwner = await f.DB.prepare('SELECT owner_id FROM auth_credentials WHERE username = ?').bind('other-user').first();
+  assert.match(newOwner.owner_id, /^auth:/);
+  assert.notEqual(newOwner.owner_id, 'sites-user-alice');
+  assert.equal((await attacker.request('/api/session')).body.profile, null);
+  assert.equal((await attacker.request('/api/profile?handle=alice&month=2026-11')).status, 404);
+});
+
+test('platform headers alone never authorize profiles, trades, or image mutations', async t => {
+  const f = await fixture(t); const spoofed = f.client({platform: 'sites-user-alice'});
+  assert.deepEqual((await spoofed.request('/api/session')).body, {user: null, profile: null});
+  assert.equal((await spoofed.request('/api/profile', f.profile)).status, 401);
+  assert.equal((await spoofed.request('/api/trades', f.trade)).status, 401);
+  assert.equal((await spoofed.request('/api/trades/update', {trade_id: 'foreign', notes: 'changed'})).status, 401);
+  assert.equal((await spoofed.request('/api/trades/delete', {trade_id: 'foreign'})).status, 401);
+  assert.equal((await spoofed.request('/api/images/delete', {image_id: 'foreign'})).status, 401);
+  const form = new FormData(); form.set('trade_id', 'foreign');
+  form.set('file', new File([new Uint8Array([137,80,78,71,13,10,26,10])], 'image.png', {type: 'image/png'}));
+  assert.equal((await spoofed.request('/api/images', undefined, {form})).status, 401);
 });
 
 test('password actors remain isolated through profile, trade, and private image APIs', async t => {
@@ -247,4 +269,21 @@ test('persistent atomic rate limits block nonexistent users before expensive ver
   assert.ok(attempts.every(attempt => attempt.status === 429));
   assert.equal((await f.DB.prepare('SELECT attempts FROM auth_rate_limits WHERE key_hash = ?').bind(key).first()).attempts, 12);
   assert.equal(attempts[0].response.headers.get('retry-after'), '900');
+});
+
+test('configured frontend origin supports password auth without granting identity or weakening account limits', async t => {
+  const f = await fixture(t); const publicOrigin = 'https://genesis-demo.vercel.app';
+  const env = {DB: f.DB, PUBLIC_ORIGIN: publicOrigin};
+  const request = (path, payload, origin = publicOrigin, config = env) => handleApi(new Request(ORIGIN + path, {
+    method: 'POST', headers: {origin, 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.10'}, body: JSON.stringify(payload),
+  }), config);
+  const now = Date.now(); const window = Math.floor(now / 900000) * 900000;
+  const key = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('register:ip:198.51.100.10'))).toString('hex');
+  await f.DB.prepare('INSERT INTO auth_rate_limits (key_hash,window_start,attempts,updated_at) VALUES(?,?,?,?)').bind(key, window, 6, now).run();
+  const registration = await request('/api/auth/register', {username: 'proxy-user', password: PASSWORD});
+  assert.equal(registration.status, 201, JSON.stringify(await registration.clone().json()));
+  assert.match(registration.headers.get('set-cookie'), /^__Host-genesis_session=/);
+  assert.equal((await request('/api/auth/register', {username: 'direct-user', password: PASSWORD}, ORIGIN)).status, 429);
+  assert.equal((await request('/api/auth/login', {username: 'proxy-user', password: PASSWORD}, 'https://other.vercel.app')).status, 403);
+  assert.equal((await request('/api/auth/login', {username: 'proxy-user', password: PASSWORD}, publicOrigin, {DB: f.DB, PUBLIC_ORIGIN: `${publicOrigin}/path`})).status, 403);
 });

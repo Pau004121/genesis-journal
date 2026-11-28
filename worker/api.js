@@ -1,5 +1,6 @@
 import { replayTrades, summarizeTrades, roundMoney, moneyCents } from './domain.js';
 import { handleAuth, resolveIdentity } from './auth.js';
+import { isAllowedOrigin } from './origin.js';
 
 const MAX_BODY = 1024 * 1024;
 const MAX_TRADES = 5000;
@@ -107,10 +108,8 @@ function validateTrade(payload, profile, current) {
   };
 }
 
-function sameOrigin(request) {
-  const origin = new URL(request.url).origin;
-  if (request.headers.get('origin') !== origin ||
-      !['same-origin', 'none', null].includes(request.headers.get('sec-fetch-site'))) {
+function sameOrigin(request, env) {
+  if (!isAllowedOrigin(request, env)) {
     throw new ApiError(403, 'Submit changes from this site');
   }
 }
@@ -135,8 +134,8 @@ async function readBytes(request, limit, message) {
   return bytes;
 }
 
-async function readBody(request) {
-  sameOrigin(request);
+async function readBody(request, env) {
+  sameOrigin(request, env);
   if ((request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new ApiError(415, 'Send request data as application/json');
   }
@@ -208,8 +207,8 @@ function imageType(bytes) {
   return null;
 }
 
-async function uploadImage(request, db, bucket, userId) {
-  sameOrigin(request);
+async function uploadImage(request, db, bucket, userId, env) {
+  sameOrigin(request, env);
   if (!bucket) throw new ApiError(503, 'Image storage is not configured');
   const contentType = request.headers.get('content-type') ?? '';
   if (!contentType.toLowerCase().startsWith('multipart/form-data;')) throw new ApiError(415, 'Upload an image using multipart/form-data');
@@ -500,8 +499,8 @@ export async function handleApi(request, env) {
       throw new ApiError(404, 'API endpoint not found');
     }
     if (!userId) throw new ApiError(401, 'Sign in to save your journal');
-    if (url.pathname === '/api/images') return await uploadImage(request, db, env.BUCKET, userId);
-    const payload = await readBody(request);
+    if (url.pathname === '/api/images') return await uploadImage(request, db, env.BUCKET, userId, env);
+    const payload = await readBody(request, env);
     if (url.pathname === '/api/images/delete') return await deleteImage(db, env.BUCKET, userId, payload);
     if (url.pathname === '/api/profile') return await saveProfile(db, userId, payload);
     return await changeTrade(db, userId, payload, ({'/api/trades': 'add', '/api/trades/update': 'update', '/api/trades/delete': 'delete'})[url.pathname], env.BUCKET);

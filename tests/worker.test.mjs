@@ -40,3 +40,16 @@ test('bundled auth route bounds streamed request bytes before hashing or databas
   assert.equal(response.status,413);assert.equal(cancelled,true);assert.ok(chunks<=10);
   assert.match((await response.json()).error,/too large/);
 });
+
+test('bundled backtest accepts only the exact configured front-door origin with same-origin fetch metadata',async()=>{
+  const publicOrigin='https://genesis-example.vercel.app';
+  const request=(browserOrigin=publicOrigin,extra={})=>new Request(origin+'/api/backtest',{
+    method:'POST',headers:{Origin:browserOrigin,'Content-Type':'application/json','Sec-Fetch-Site':'same-origin',...extra},
+    body:JSON.stringify({strategy:'sma',start_date:'2026-09-01',end_date:'2026-11-28'}),
+  });
+  const response=await worker.fetch(request(),{PUBLIC_ORIGIN:publicOrigin});
+  assert.equal(response.status,200);assert.ok((await response.json()).summary.total_trades>0);
+  assert.equal((await worker.fetch(request('https://other.vercel.app'),{PUBLIC_ORIGIN:publicOrigin})).status,403);
+  assert.equal((await worker.fetch(request(publicOrigin,{'Sec-Fetch-Site':'cross-site'}),{PUBLIC_ORIGIN:publicOrigin})).status,403);
+  assert.equal((await worker.fetch(request(),{PUBLIC_ORIGIN:publicOrigin+'/path'})).status,403);
+});

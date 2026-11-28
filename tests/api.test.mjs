@@ -26,21 +26,44 @@ class TestBucket {
   }
 }
 
+// Fast test-only password actors. Production never accepts fixture identities:
+// these rows issue real opaque-cookie sessions checked by resolveIdentity.
+async function testSession(DB, ownerId) {
+  let credential = await DB.prepare('SELECT id, auth_version FROM auth_credentials WHERE owner_id = ?').bind(ownerId).first();
+  if (!credential) {
+    const ownerHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ownerId))).toString('hex');
+    credential = {id: crypto.randomUUID(), auth_version: 0};
+    await DB.prepare(`INSERT INTO auth_credentials (id,owner_id,username,password_salt,password_hash,recovery_hash,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?)`).bind(credential.id, ownerId, `test-${ownerHash.slice(0, 16)}`,
+    Buffer.alloc(16).toString('base64url'), Buffer.alloc(32).toString('base64url'), '0'.repeat(64), Date.now(), Date.now()).run();
+  }
+  const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+  const hash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))).toString('hex');
+  await DB.prepare('INSERT INTO auth_sessions (token_hash,credential_id,auth_version,expires_at,created_at) VALUES (?,?,?,?,?)')
+    .bind(hash, credential.id, credential.auth_version, Date.now() + 86400000, Date.now()).run();
+  return `__Host-genesis_session=${token}`;
+}
+
 async function fixture(t) {
   const DB = new D1Database(':memory:');
   for (const migration of migrations) await DB.exec(migration);
   const BUCKET = new TestBucket();
+  const actors = new Map();
+  function cookie(user) {
+    if (!actors.has(user)) actors.set(user, testSession(DB, user));
+    return actors.get(user);
+  }
   t.after(() => DB.close());
-  async function request(path, {user, payload, method, headers = {}, rawBody, form} = {}) {
+  async function request(path, {user, payload, method, headers = {}, rawBody, form, env = {}} = {}) {
     const requestHeaders = new Headers(headers);
-    if (user) requestHeaders.set('oai-authenticated-user-id', user);
+    if (user) requestHeaders.set('cookie', await cookie(user));
     const verb = method ?? (payload !== undefined || rawBody !== undefined || form ? 'POST' : 'GET');
     if (verb === 'POST') {
       if (!requestHeaders.has('origin')) requestHeaders.set('origin', ORIGIN);
       if (!form && !requestHeaders.has('content-type')) requestHeaders.set('content-type', 'application/json');
     }
     const body = form ?? rawBody ?? (payload !== undefined ? JSON.stringify(payload) : undefined);
-    const response = await handleApi(new Request(ORIGIN + path, {method: verb, headers: requestHeaders, body}), {DB, BUCKET});
+    const response = await handleApi(new Request(ORIGIN + path, {method: verb, headers: requestHeaders, body}), {DB, BUCKET, ...env});
     const content = response.headers.get('content-type')?.includes('application/json') ? await response.json() : await response.text();
     return {status: response.status, body: content, response};
   }
@@ -54,29 +77,32 @@ async function fixture(t) {
   }
   const trade = (changes = {}) => ({date: '2026-01-10', time: '12:00', symbol: 'EURUSD', side: 'long',
     planned_rr: 2, risk_percent: 1, outcome: 'win', notes: 'Private trading note', ...changes});
-  async function upload(user, tradeId, {data = PNG, type = 'image/png', name = 'chart.png', is_public, headers} = {}) {
+  async function upload(user, tradeId, {data = PNG, type = 'image/png', name = 'chart.png', is_public, headers, env} = {}) {
     const form = new FormData();
     form.set('trade_id', tradeId);
     form.set('file', new File([data], name, {type}));
     if (is_public !== undefined) form.set('is_public', is_public);
-    return request('/api/images', {user, form, headers});
+    return request('/api/images', {user, form, headers, env});
   }
   async function image(id, user, bucket = BUCKET) {
-    return handleApi(new Request(`${ORIGIN}/api/images/${id}`, {headers: user ? {'oai-authenticated-user-id': user} : {}}), {DB, BUCKET: bucket});
+    return handleApi(new Request(`${ORIGIN}/api/images/${id}`, {headers: user ? {cookie: await cookie(user)} : {}}), {DB, BUCKET: bucket});
   }
-  return {DB, BUCKET, request, profile, trade, upload, image};
+  return {DB, BUCKET, request, profile, trade, upload, image, cookie};
 }
 
-test('profiles use Sites identity, expose no user IDs/email, and require sign-in to write', async t => {
+test('profiles use password sessions, expose no user IDs/email, and require sign-in to write', async t => {
   const f = await fixture(t);
   const anon = await f.request('/api/session');
   assert.deepEqual(anon.body, {user: null, profile: null});
   assert.equal((await f.request('/api/profile', {payload: {owner_id: 'alice'}})).status, 401);
   const emailOnly = await f.request('/api/session', {headers: {'oai-authenticated-user-email': 'alice@example.test'}});
   assert.equal(emailOnly.body.user, null);
+  assert.equal((await f.request('/api/session', {headers: {'oai-authenticated-user-id': 'alice'}})).body.user, null);
   await f.profile('alice', {display_name: 'Alice', bio: 'A demo journal'});
   const session = await f.request('/api/session', {user: 'alice', headers: {'oai-authenticated-user-email': 'secret@example.test'}});
-  assert.deepEqual(session.body.user, {signed_in: true, auth_method: 'chatgpt', has_password: false});
+  assert.equal(session.body.user.auth_method, 'password');
+  assert.equal(session.body.user.has_password, true);
+  assert.equal(session.body.user.signed_in, true);
   assert.equal(session.body.profile.handle, 'alice');
   assert.equal('owner_id' in session.body.profile, false);
   assert.equal(JSON.stringify(session.body).includes('secret@example.test'), false);
@@ -211,7 +237,7 @@ test('CSRF, body size, content type, malformed JSON, and input bounds are enforc
   await f.profile('alice');
   assert.equal((await f.request('/api/trades', {user: 'alice', payload: f.trade(), headers: {origin: 'https://attacker.example'}})).status, 403);
   const noOrigin = await handleApi(new Request(ORIGIN + '/api/trades', {method: 'POST',
-    headers: {'oai-authenticated-user-id': 'alice', 'content-type': 'application/json'}, body: JSON.stringify(f.trade())}), {DB: f.DB});
+    headers: {cookie: await f.cookie('alice'), 'content-type': 'application/json'}, body: JSON.stringify(f.trade())}), {DB: f.DB});
   assert.equal(noOrigin.status, 403);
   assert.equal((await f.request('/api/trades', {user: 'alice', payload: f.trade(), headers: {'sec-fetch-site': 'cross-site'}})).status, 403);
   assert.equal((await f.request('/api/trades', {user: 'alice', payload: f.trade(), headers: {'content-type': 'text/plain'}})).status, 415);
@@ -228,6 +254,24 @@ test('CSRF, body size, content type, malformed JSON, and input bounds are enforc
   assert.equal((await f.request('/api/profile', {user: 'alice', payload: {starting_balance: null}})).status, 400);
   assert.equal((await f.request('/api/profile', {user: 'alice', payload: {is_public: 1}})).status, 400);
   assert.equal((await f.request('/api/profile?handle=alice&month=2026-01')).body.trades.length, 0);
+});
+
+test('only the exact configured HTTPS frontend origin can proxy JSON and multipart mutations', async t => {
+  const f = await fixture(t); await f.profile('alice');
+  const publicOrigin = 'https://genesis-demo.vercel.app';
+  const options = {user: 'alice', headers: {origin: publicOrigin}, env: {PUBLIC_ORIGIN: publicOrigin}};
+  const added = await f.request('/api/trades', {...options, payload: f.trade()});
+  assert.equal(added.status, 201, JSON.stringify(added.body));
+  const uploaded = await f.upload('alice', added.body.trade.id, {headers: options.headers, env: options.env});
+  assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
+  assert.equal((await f.request('/api/profile', {headers: options.headers, env: options.env, payload: {display_name: 'Unauthorized'}})).status, 401);
+  for (const PUBLIC_ORIGIN of ['*', 'https://*.vercel.app', 'http://genesis-demo.vercel.app',
+    `${publicOrigin}/`, `${publicOrigin}/path`, `${publicOrigin}?x=1`, 'https://user:password@genesis-demo.vercel.app']) {
+    const result = await f.request('/api/trades', {...options, env: {PUBLIC_ORIGIN}, payload: f.trade()});
+    assert.equal(result.status, 403, JSON.stringify({PUBLIC_ORIGIN, result}));
+  }
+  assert.equal((await f.request('/api/trades', {...options, headers: {origin: 'https://other.vercel.app'}, payload: f.trade()})).status, 403);
+  assert.equal((await f.request('/api/trades', {...options, headers: {origin: publicOrigin, 'sec-fetch-site': 'cross-site'}, payload: f.trade()})).status, 403);
 });
 
 test('handle uniqueness is case insensitive and each user owns one profile', async t => {
@@ -305,10 +349,11 @@ test('chosen session, date, and time persist after reopening storage and partial
   let DB = new D1Database(databasePath);
   t.after(async () => { DB.close(); await rm(directory, {recursive: true, force: true}); });
   for (const migration of migrations) await DB.exec(migration);
+  const actorCookie = await testSession(DB, 'alice');
   const request = async (path, payload) => {
     const response = await handleApi(new Request(ORIGIN + path, {
       method: payload === undefined ? 'GET' : 'POST',
-      headers: {'oai-authenticated-user-id': 'alice', origin: ORIGIN, 'content-type': 'application/json'},
+      headers: {cookie: actorCookie, origin: ORIGIN, 'content-type': 'application/json'},
       body: payload === undefined ? undefined : JSON.stringify(payload),
     }), {DB});
     return {status: response.status, body: await response.json()};
@@ -349,12 +394,13 @@ test('session migration preserves existing trades and defaults legacy and omitte
   // this test intentionally delays the trade-session column migration.
   const authIndex = migrationFiles.findIndex(name => name === '0003_password_auth.sql');
   if (authIndex >= 0) await DB.exec(migrations[authIndex]);
+  const actorCookie = await testSession(DB, 'alice');
   const stamp = '2026-01-01T00:00:00Z';
   await DB.prepare(`INSERT INTO profiles (id,owner_id,handle,display_name,starting_balance,risk_percent,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?)`).bind('legacy-profile', 'alice', 'alice', 'Alice', 10000, 1, stamp, stamp).run();
   await DB.prepare(`INSERT INTO trades (id,profile_id,date,time,symbol,side,planned_rr,risk_percent,outcome,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`).bind('legacy-trade', 'legacy-profile', '2026-01-10', '12:00', 'EURUSD', 'long', 2, 1, 'win', stamp, stamp).run();
-  const getDetail = () => handleApi(new Request(`${ORIGIN}/api/profile?handle=alice&month=2026-01`, {headers: {'oai-authenticated-user-id': 'alice'}}), {DB});
+  const getDetail = () => handleApi(new Request(`${ORIGIN}/api/profile?handle=alice&month=2026-01`, {headers: {cookie: actorCookie}}), {DB});
   const before = await (await getDetail()).json();
   for (let index = 2; index < migrations.length; index++) if (index !== authIndex) await DB.exec(migrations[index]);
   const after = await (await getDetail()).json();
@@ -366,7 +412,7 @@ test('session migration preserves existing trades and defaults legacy and omitte
   const csv = await handleApi(new Request(`${ORIGIN}/api/trades.csv?handle=alice&month=2026-01`), {DB});
   assert.match(await csv.text(), /entry_time,exit_time,session,risk_percent/);
   const omitted = await handleApi(new Request(`${ORIGIN}/api/trades`, {method: 'POST',
-    headers: {'oai-authenticated-user-id': 'alice', origin: ORIGIN, 'content-type': 'application/json'},
+    headers: {cookie: actorCookie, origin: ORIGIN, 'content-type': 'application/json'},
     body: JSON.stringify({date: '2026-02-01', symbol: 'EURUSD', side: 'short', planned_rr: 2, outcome: 'loss'}),
   }), {DB});
   assert.equal(omitted.status, 201);
@@ -493,11 +539,11 @@ test('missing storage is reported clearly and failed bucket cleanup cannot expos
   const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
   const uploaded = await f.upload('alice', added.body.trade.id, {is_public: 'true'});
   // Explicit absent binding, because the fixture helper supplies its default.
-  const absent = await handleApi(new Request(`${ORIGIN}/api/images/${uploaded.body.image.id}`, {headers: {'oai-authenticated-user-id': 'alice'}}), {DB: f.DB});
+  const absent = await handleApi(new Request(`${ORIGIN}/api/images/${uploaded.body.image.id}`, {headers: {cookie: await f.cookie('alice')}}), {DB: f.DB});
   assert.equal(absent.status, 503);
   assert.match((await absent.json()).error, /storage is not configured/);
   const form = new FormData(); form.set('trade_id', added.body.trade.id); form.set('file', new File([PNG], 'chart.png', {type: 'image/png'}));
-  const noBucketUpload = await handleApi(new Request(`${ORIGIN}/api/images`, {method: 'POST', headers: {origin: ORIGIN, 'oai-authenticated-user-id': 'alice'}, body: form}), {DB: f.DB});
+  const noBucketUpload = await handleApi(new Request(`${ORIGIN}/api/images`, {method: 'POST', headers: {origin: ORIGIN, cookie: await f.cookie('alice')}, body: form}), {DB: f.DB});
   assert.equal(noBucketUpload.status, 503);
   f.BUCKET.failDelete = true;
   t.mock.method(console, 'error', () => {});

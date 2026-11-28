@@ -90,7 +90,7 @@ function renderAccounts(){
   $('.profile strong').textContent=p?.display_name||'Personal workspace';
   $('#account-list').innerHTML=p?`<button class="account-item ${state.handle===p.handle?'selected':''}" data-profile="${escapeHTML(p.handle)}"><span class="account-emoji">${icon('book')}</span><span><strong>${escapeHTML(p.display_name)}</strong><small>@${escapeHTML(p.handle)} · ${p.is_public?'Public':'Private'}</small></span></button><button class="nav-item profile-settings-link" data-edit-profile>${icon('sliders')}Balance & risk settings</button>`:`<div class="sidebar-onboarding"><span class="square-icon">${icon('book')}</span><strong>A journal of your own.</strong><p>Save your trades and track your progress across devices.</p><button class="button secondary" data-edit-profile>Get started</button></div>`;
   const user=state.session?.user;
-  if(user)$('#account-list').insertAdjacentHTML('beforeend',`<button class="nav-item profile-settings-link" data-account-security>${icon('shield')}Account security${!user.has_password?'<span class="nav-new">NEW</span>':''}</button>`);
+  if(user)$('#account-list').insertAdjacentHTML('beforeend',`<button class="nav-item profile-settings-link" data-account-security>${icon('shield')}Account security</button>`);
   $('#auth-controls').innerHTML=user?`<button class="profile-user-button" data-edit-profile><span class="avatar small">${escapeHTML((p?.display_name||user.username||'You').slice(0,2).toUpperCase())}</span><span>${escapeHTML(p?.display_name||user.username||'Set up profile')}</span></button><button class="icon-button security-top-button" data-account-security aria-label="Account security" title="Account security">${icon('shield')}</button><button class="signout-link" data-auth-logout>Sign out</button>`:'<button id="signin-link" class="button secondary sign-in-button" data-auth-open>Sign in</button>';
   $$('.profile-action-label').forEach(el=>el.textContent=p?'Profile settings':'Create your profile');
 }
@@ -116,25 +116,25 @@ function clearRecoveryCode(){recoveryCode='';recoveryUsername='';$('#auth-recove
 function setAuthBusy(busy){authBusy=busy;$('#auth-form [type="submit"]').disabled=busy;$$('#auth-tabs button,.auth-form-links button').forEach(button=>button.disabled=busy);$('#close-signin-dialog').disabled=busy;}
 function setAuthMode(mode='login',username=$('#auth-username').value){
   if(authBusy||recoveryCode)return;
-  if(!['login','signup','forgot','link'].includes(mode))mode='login';authMode=mode;
-  const signingUp=mode==='signup'||mode==='link',forgot=mode==='forgot';
+  if(!['login','signup','forgot'].includes(mode))mode='login';authMode=mode;
+  const signingUp=mode==='signup',forgot=mode==='forgot';
   $('#auth-form').reset();clearAuthSecrets();$('#auth-username').value=username||'';
   $('#signin-dialog').setAttribute('aria-labelledby','signin-title');$('#auth-entry-pane').classList.remove('hidden');$('#auth-recovery-pane').classList.add('hidden');$('#close-signin-dialog').classList.remove('hidden');
-  $('#signin-title').innerHTML=({login:'Welcome back',signup:'Make room for your process',forgot:'Find your way back',link:'Another way into your journal'})[mode]+'<span class="title-dot">.</span>';
-  $('#auth-description').textContent=({login:'Sign in to pick up where your process left off.',signup:'One account for your trades, your progress, and your next idea.',forgot:'Use your saved recovery code to choose a new password. You’ll receive a replacement code.',link:'Add a username and password to this account. Your profile, trades, and images stay together.'})[mode];
-  $('#auth-submit-label').textContent=({login:'Sign in',signup:'Create account',forgot:'Reset password',link:'Enable password login'})[mode];
-  $('#auth-tabs').classList.toggle('hidden',forgot||mode==='link');$$('[data-auth-mode]').forEach(button=>{button.classList.toggle('active',button.dataset.authMode===mode);});
+  $('#signin-title').innerHTML=({login:'Welcome back',signup:'Make room for your process',forgot:'Find your way back'})[mode]+'<span class="title-dot">.</span>';
+  $('#auth-description').textContent=({login:'Sign in to pick up where your process left off.',signup:'One account for your trades, your progress, and your next idea.',forgot:'Use your saved recovery code to choose a new password. You’ll receive a replacement code.'})[mode];
+  $('#auth-submit-label').textContent=({login:'Sign in',signup:'Create account',forgot:'Reset password'})[mode];
+  $('#auth-tabs').classList.toggle('hidden',forgot);$$('[data-auth-mode]').forEach(button=>{button.classList.toggle('active',button.dataset.authMode===mode);});
   $('#auth-recovery-field').classList.toggle('hidden',!forgot);$('#auth-recovery-input').disabled=!forgot;$('#auth-recovery-input').required=forgot;
   $('#auth-confirm-field').classList.toggle('hidden',mode==='login');$('#auth-confirm').disabled=mode==='login';$('#auth-confirm').required=mode!=='login';
   $('#auth-password-caption').textContent=forgot?'New password':'Password';$('#auth-password').autocomplete=mode==='login'?'current-password':'new-password';
   $('#auth-password-help').classList.toggle('hidden',mode==='login');$('#auth-username-help').classList.toggle('hidden',!signingUp);
   $('#forgot-password-link').classList.toggle('hidden',mode!=='login');$('#back-to-login-link').classList.toggle('hidden',!forgot);
-  $('#auth-provider').classList.toggle('hidden',mode==='link');$('#auth-error').classList.add('hidden');
-  $('#auth-footnote').textContent=mode==='forgot'?'There is no email reset. If you lose both your password and recovery code, this account cannot be recovered.':mode==='link'?'Your existing trading history stays with this account.':'Your journal stays connected to your account. Your notes stay private.';
+  $('#auth-error').classList.add('hidden');
+  $('#auth-footnote').textContent=mode==='forgot'?'There is no email reset. If you lose both your password and recovery code, this account cannot be recovered.':'Your journal stays connected to your account. Your notes stay private.';
 }
 function openAuth(mode='login'){
   if(recoveryCode){if(!$('#signin-dialog').open)$('#signin-dialog').showModal();return;}
-  closeDrawer();setAuthMode(mode,mode==='link'?(state.session?.user?.username||state.ownProfile?.handle||''):'');
+  closeDrawer();setAuthMode(mode,'');
   if(!$('#signin-dialog').open)$('#signin-dialog').showModal();
 }
 function showRecoveryCode(code,username,next){
@@ -162,18 +162,17 @@ async function submitAuth(event){
     if(mode==='login'){$('#signin-dialog').close();await refreshAuthenticatedView(true);toast('Welcome back. Your journal is ready.');}
     else showRecoveryCode(result.recovery_code,result.user?.username||username,mode==='forgot'?'login':'setup');
   }catch(error){errorBox.textContent=error.message;errorBox.classList.remove('hidden');}
-  finally{payload.password='';if(payload.recovery_code)payload.recovery_code='';setAuthBusy(false);$('#auth-submit-label').textContent=({login:'Sign in',signup:'Create account',forgot:'Reset password',link:'Enable password login'})[mode];}
+  finally{payload.password='';if(payload.recovery_code)payload.recovery_code='';setAuthBusy(false);$('#auth-submit-label').textContent=({login:'Sign in',signup:'Create account',forgot:'Reset password'})[mode];}
 }
 function openSecurity(){
   if(!state.session?.user){openAuth('login');return;}closeDrawer();const user=state.session.user;
-  $('#security-account-label').textContent=user.username?`Signed in as ${user.username}`:'Connected with ChatGPT';
-  $('#security-enable-panel').classList.toggle('hidden',Boolean(user.has_password));$('#security-password-panels').classList.toggle('hidden',!user.has_password);
+  $('#security-account-label').textContent=user.username?`Signed in as ${user.username}`:'Your account';
   $('#change-password-form').reset();$('#regenerate-recovery-form').reset();$('#change-password-error').classList.add('hidden');$('#regenerate-recovery-error').classList.add('hidden');
   $('#security-dialog').showModal();
 }
 async function signOut(){
   const buttons=$$('[data-auth-logout]');buttons.forEach(button=>button.disabled=true);
-  try{const result=await api('/api/auth/logout',{});if(result.chatgpt_signout){location.assign('/signout-with-chatgpt?return_to=%2F');return;}
+  try{await api('/api/auth/logout',{});
     closeDrawer();$('#profile-dialog').close();$('#manual-trade-dialog').close();$('#security-dialog').close();clearAuthSecrets();await refreshAuthenticatedView();toast('You’re signed out.');
   }catch(error){toast(error.message);buttons.forEach(button=>button.disabled=false);}
 }
@@ -444,7 +443,6 @@ $('#download-recovery-code').addEventListener('click',()=>{if(!recoveryCode)retu
 $('#continue-after-recovery').addEventListener('click',async()=>{if(!$('#recovery-saved').checked)return;const next=recoveryNext,username=recoveryUsername;clearRecoveryCode();if(next==='login'){setAuthMode('login',username);toast('Password reset. Sign in with your new password.');}else{$('#signin-dialog').close();try{await refreshAuthenticatedView(next==='setup');toast(next==='security'?'Your new recovery code is saved.':'You’re ready to continue.');}catch(error){toast(error.message);}}});
 $('#close-security-dialog').addEventListener('click',()=>$('#security-dialog').close());
 $('#security-dialog').addEventListener('close',()=>{$$('#security-dialog input[type="password"]').forEach(input=>input.value='');});
-$('#enable-password-login').addEventListener('click',()=>{$('#security-dialog').close();openAuth('link');});
 $('#change-password-form').addEventListener('submit',changePassword);
 $('#regenerate-recovery-form').addEventListener('submit',replaceRecoveryCode);
 $('#manual-trade-form').addEventListener('input',updateManualPreview);

@@ -2,6 +2,7 @@ import { ASSETS } from './assets.generated.js';
 import { handleApi } from './api.js';
 import { getDemoDetail } from './demo.js';
 import { runBacktest, parseCsv } from './backtest.js';
+import { isAllowedOrigin } from './origin.js';
 
 const JSON_HEADERS={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
 async function boundedText(request,limit){
@@ -22,7 +23,7 @@ export default {
         return Response.json(getDemoDetail(month),{headers:JSON_HEADERS});
       }
       if(url.pathname==='/api/backtest'&&request.method==='POST'){
-        if(request.headers.get('Origin')!==url.origin)return Response.json({error:'Submit this request from the journal.'},{status:403,headers:JSON_HEADERS});
+        if(!isAllowedOrigin(request,env))return Response.json({error:'Submit this request from the journal.'},{status:403,headers:JSON_HEADERS});
         if(!request.headers.get('Content-Type')?.startsWith('application/json'))return Response.json({error:'JSON is required.'},{status:400,headers:JSON_HEADERS});
         try{const text=await boundedText(request,12*1024*1024);const config=JSON.parse(text),bars=config.csv?parseCsv(config.csv):null;delete config.csv;return Response.json(runBacktest(config,bars),{headers:JSON_HEADERS});}catch(error){return Response.json({error:error.message},{status:error.status||400,headers:JSON_HEADERS});}
       }

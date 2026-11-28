@@ -1,4 +1,5 @@
 import { scryptAsync } from '@noble/hashes/scrypt.js';
+import { isAllowedOrigin, configuredPublicOrigin } from './origin.js';
 
 export const PASSWORD_HASH_OPTIONS = Object.freeze({N: 16384, r: 8, p: 5, dkLen: 32, maxmem: 32 * 1024 * 1024, asyncTick: 8});
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
@@ -44,7 +45,6 @@ function password(value) {
   if (typeof value !== 'string' || value.length < 15 || value.length > 128) throw new AuthError(400, 'Password must contain 15–128 characters');
   return value;
 }
-function platformIdentity(request) { const id = request.headers.get('oai-authenticated-user-id'); return id?.trim() || null; }
 function cookieSettings(request) {
   const url = new URL(request.url);
   const secure = url.protocol === 'https:';
@@ -65,8 +65,8 @@ function rawSession(request) {
 }
 async function first(db, sql, ...args) { return db.prepare(sql).bind(...args).first(); }
 function statement(db, sql, ...args) { return db.prepare(sql).bind(...args); }
-function publicUser(credential, method = 'password') {
-  return {signed_in: true, auth_method: method, ...(credential ? {username: credential.username} : {}), has_password: Boolean(credential)};
+function publicUser(credential) {
+  return {signed_in: true, auth_method: 'password', username: credential.username, has_password: true};
 }
 
 export async function resolveIdentity(request, env) {
@@ -78,15 +78,11 @@ export async function resolveIdentity(request, env) {
       WHERE s.token_hash = ? AND s.expires_at > ? AND s.auth_version = c.auth_version`, tokenHash, Date.now());
     if (row) return {id: row.owner_id, credential_id: row.id, auth_version: row.auth_version, session_hash: tokenHash, user: publicUser(row)};
   }
-  const id = platformIdentity(request);
-  if (!id) return null;
-  const credential = await first(env.DB, 'SELECT id, username, auth_version FROM auth_credentials WHERE owner_id = ?', id);
-  return {id, credential_id: credential?.id, auth_version: credential?.auth_version, user: publicUser(credential, 'chatgpt')};
+  return null;
 }
 
-async function body(request) {
-  const origin = new URL(request.url).origin;
-  if (request.headers.get('origin') !== origin || !['same-origin', 'none', null].includes(request.headers.get('sec-fetch-site'))) {
+async function body(request, env) {
+  if (!isAllowedOrigin(request, env)) {
     throw new AuthError(403, 'Submit account changes from this site');
   }
   cookieSettings(request);
@@ -111,11 +107,16 @@ async function body(request) {
   return value;
 }
 
-async function rateLimit(request, db, action, label) {
+async function rateLimit(request, env, action, label) {
+  const db = env.DB;
   const now = Date.now(); const window = Math.floor(now / RATE_WINDOW) * RATE_WINDOW;
   const ip = request.headers.get('cf-connecting-ip')?.slice(0, 64);
   const accountLimit = action === 'login' ? 8 : action === 'logout' ? 60 : 5;
-  const ipLimit = ip ? (action === 'register' ? 6 : action === 'logout' ? 90 : 24) : 120;
+  // Vercel rewrites may share an egress IP. A public-origin request gets a
+  // broader IP budget, while username limits and KDF concurrency still apply.
+  const proxyOrigin = configuredPublicOrigin(env);
+  const ipLimit = !ip || (proxyOrigin && request.headers.get('origin') === proxyOrigin)
+    ? 120 : (action === 'register' ? 6 : action === 'logout' ? 90 : 24);
   const entries = [[`ip:${ip || 'unavailable'}`, ipLimit], [`account:${String(label).slice(0, 128).toLowerCase()}`, accountLimit]];
   const results = [];
   for (const [key, limit] of entries) {
@@ -227,7 +228,7 @@ async function reset(request, env, payload) {
     statement(env.DB, 'DELETE FROM auth_sessions WHERE credential_id = ? AND changes() = 1', credential.id),
   ]);
   if (results[0].meta.changes !== 1) throw new AuthError(401, 'Unable to reset this account. Check your username and recovery code.');
-  return response({recovery_code: code, chatgpt_signout: Boolean(platformIdentity(request))}, 200, sessionCookie(request, '', true));
+  return response({recovery_code: code}, 200, sessionCookie(request, '', true));
 }
 
 async function accountCredential(request, env) {
@@ -277,10 +278,10 @@ export async function handleAuth(request, env) {
     if (request.method !== 'POST') throw new AuthError(405, 'Method not allowed');
     const action = path.slice('/api/auth/'.length);
     if (!['register', 'login', 'logout', 'reset', 'change-password', 'recovery-code'].includes(action)) throw new AuthError(404, 'Account endpoint not found');
-    const payload = await body(request);
+    const payload = await body(request, env);
     const label = ['change-password', 'recovery-code', 'logout'].includes(action)
       ? (await resolveIdentity(request, env))?.id ?? 'anonymous' : String(payload.username ?? '').trim();
-    await rateLimit(request, env.DB, action, label);
+    await rateLimit(request, env, action, label);
     if (action === 'register') return await register(request, env, payload);
     if (action === 'login') return await login(request, env, payload);
     if (action === 'reset') return await reset(request, env, payload);
@@ -288,7 +289,7 @@ export async function handleAuth(request, env) {
     if (action === 'recovery-code') return await rotateRecovery(request, env, payload);
     const token = rawSession(request);
     if (token) await statement(env.DB, 'DELETE FROM auth_sessions WHERE token_hash = ?', await digest(token)).run();
-    return response({ok: true, chatgpt_signout: Boolean(platformIdentity(request))}, 200, sessionCookie(request, '', true));
+    return response({ok: true}, 200, sessionCookie(request, '', true));
   } catch (error) {
     if (error instanceof AuthError) {
       const result = response({error: error.message}, error.status);

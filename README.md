@@ -2,11 +2,11 @@
 
 A shared HTML trading journal with a dark green dashboard, monthly calendar, risk-based balances, public profiles, and chart screenshots.
 
-**Live site:** https://genesis-trade-journal-pau.icy-lamp-1597.chatgpt.site
+**Public hosting target:** a free `*.vercel.app` address, assigned when the Vercel project is deployed. `vercel.json` is ready to keep the page, API requests, and images on that address while the existing database and image storage remain on the backend. Set the backend's `PUBLIC_ORIGIN` to the assigned HTTPS origin before using sign-in through the new address.
 
 ## Use the journal
 
-1. Open the live site and create an account with a username and a 15–128 character password. Email and ChatGPT are not required. Save the recovery code shown after account creation; it is displayed only once.
+1. Open the app and create an account with a username and a 15–128 character password. No email or external sign-in is required. Save the recovery code shown after account creation; it is displayed only once.
 2. Create a profile, choose a starting balance, and set a default risk percentage. Choose whether your profile should be public.
 3. Add a trade with its date, time, trading session, instrument, direction, risk percentage, planned risk/reward, and win/loss/breakeven result.
 4. Optionally attach up to four PNG, JPEG, or WebP screenshots, up to 5 MB each. Images are private unless you select **Show new images on my public profile**. Notes always remain private.
@@ -20,7 +20,7 @@ Use the same username and password on another device. The browser's sign-in sess
 
 If you forget your password, recover the account with your username, saved recovery code, and a new password. Recovery replaces the old code and ends all password sign-in sessions. Save the replacement code, then sign in again. There is no email reset or recovery without a valid code for a username-only account.
 
-ChatGPT sign-in remains optional. If you already have a journal through ChatGPT, first sign in with that same ChatGPT account, then add username/password credentials to keep the existing profile, trades, and images. Creating a separate account while signed out creates a separate journal.
+Username/password is the only sign-in method. Public journals remain readable without an account.
 
 Account security lets you change your password or generate a replacement recovery code after confirming your current password. Changing a password signs out other password sessions; replacing the recovery code immediately disables the previous code. Your login username and public profile handle are separate.
 
@@ -42,7 +42,11 @@ Backtest studio supports SMA crossover and RSI mean reversion on clearly labelle
 
 The browser interface is HTML, CSS, and JavaScript in `public/`. A Cloudflare-compatible JavaScript Worker serves it and provides the authenticated API. SQLite-compatible D1 stores profiles and trades; R2 stores chart images behind access checks. This backend provides cross-device saving and server-enforced ownership.
 
-GitHub hosts the source code. [GitHub Pages serves static files](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages); the shared app uses the hosted Worker, database, and sign-in. `docs/index.html` is an optional GitHub Pages entry that opens the live app.
+GitHub hosts the source code. The Vercel deployment uses a fixed external rewrite to the Worker for every app path. This is a reverse proxy, so the browser keeps its Vercel address; there is no iframe or app redirect. No Vercel Function or second database is needed. `docs/index.html` is an optional GitHub Pages entry and is not the app backend.
+
+After assigning the production Vercel URL, set the backend's `PUBLIC_ORIGIN` environment variable to that exact HTTPS origin, with no path or trailing slash. The server then accepts same-origin browser writes from that front door. Preview URLs are not implicitly trusted. Keep the backend deployment public so the reverse proxy can reach its password-based API.
+
+`vercel-public/` is intentionally empty: Vercel checks static files before external rewrites, so deploying the source `public/` directory would bypass the backend's bundled interface. The Vercel deployment skips dependency installation and builds; its routing configuration is all it needs. See [Vercel's external rewrite documentation](https://vercel.com/docs/routing/rewrites).
 
 ## Local development
 
@@ -54,7 +58,7 @@ pnpm build
 pnpm dev
 ```
 
-Open http://127.0.0.1:8878. Preview is anonymous by default. Local-only test identities are at `/__dev/login?actor=alice` and `/__dev/login?actor=bob`; `/__dev/logout` returns to anonymous browsing. These routes exist only in `scripts/dev.mjs`, bind to loopback, and are excluded from the production Worker. Local test records and images stay under ignored `.local/`.
+Open http://127.0.0.1:8878. Preview is anonymous by default; create a local username/password account to test saving. Local test records, credentials, and images stay under ignored `.local/`. The development server binds to loopback and is excluded from the production Worker.
 
 ```sh
 pnpm test
@@ -62,7 +66,7 @@ pnpm build
 pnpm validate
 ```
 
-Production identity comes from a verified server-side password session, or the hosting platform's optional ChatGPT identity. Do not expose the secondary ChatGPT path through a deployment that accepts untrusted `oai-authenticated-user-id` headers. Every profile, trade, and private image mutation is scoped to the authenticated owner on the server. The API rejects stale revisions, cross-origin writes, invalid uploads, and changes to other users' records.
+Production identity comes only from a verified server-side password session. Forwarded account or hosting-platform identity headers cannot sign in or grant ownership. Every profile, trade, and private image mutation is scoped to the authenticated owner on the server. The API rejects stale revisions, cross-origin writes, invalid uploads, and changes to other users' records.
 
 ## Files
 

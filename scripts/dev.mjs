@@ -33,35 +33,16 @@ for (const directory of migrationDirectories) {
 }
 
 const { default: worker } = await import(pathToFileURL(path.join(ROOT, 'dist', 'server', 'index.js')).href);
-const actors = Object.freeze({
-  alice: { id: 'local-alice', name: 'Alice Demo', email: 'alice@example.test' },
-  bob: { id: 'local-bob', name: 'Bob Demo', email: 'bob@example.test' },
-});
 
 const server = http.createServer(async (incoming, outgoing) => {
   try {
     const url = new URL(incoming.url, `http://127.0.0.1:${port}`);
-    if (url.pathname === '/__dev/login') {
-      const actor = url.searchParams.get('actor');
-      if (!Object.hasOwn(actors, actor)) { outgoing.writeHead(400, { 'content-type': 'text/plain' }); outgoing.end('Choose the local test actor alice or bob'); return; }
-      outgoing.writeHead(303, { location: '/', 'set-cookie': `genesis_dev_actor=${actor}; Path=/; HttpOnly; SameSite=Strict`, 'cache-control': 'no-store' });
-      outgoing.end(); return;
-    }
-    if (url.pathname === '/__dev/logout') {
-      outgoing.writeHead(303, { location: '/', 'set-cookie': 'genesis_dev_actor=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0', 'cache-control': 'no-store' });
-      outgoing.end(); return;
-    }
     const headers = new Headers();
     for (const [name, value] of Object.entries(incoming.headers)) {
-      // Never trust forwarded identity headers from a browser. The allowlisted
-      // local development cookie is the sole source of preview identities.
+      // Preview uses the same password-session cookies as production.
+      // Platform identity headers never authenticate journal users.
       if (/^(?:oai-|x-oai-|x-openai-)/i.test(name) || value === undefined || name.toLowerCase() === 'host') continue;
       headers.set(name, Array.isArray(value) ? value.join(', ') : value);
-    }
-    const actorKey = incoming.headers.cookie?.split(';').map(item => item.trim()).find(item => item.startsWith('genesis_dev_actor='))?.slice('genesis_dev_actor='.length);
-    const actor = Object.hasOwn(actors, actorKey) ? actors[actorKey] : null;
-    if (actor) {
-      headers.set('oai-authenticated-user-id', actor.id);
     }
     const chunks = []; let bytes = 0;
     for await (const chunk of incoming) {
@@ -72,7 +53,7 @@ const server = http.createServer(async (incoming, outgoing) => {
     const init = { method: incoming.method, headers };
     if (!['GET', 'HEAD'].includes(incoming.method)) init.body = Buffer.concat(chunks);
     const request = new Request(url, init);
-    const response = await worker.fetch(request, { DB: database, BUCKET: bucket }, { waitUntil(promise) { promise.catch(error => console.error('Background task:', error)); } });
+    const response = await worker.fetch(request, { DB: database, BUCKET: bucket, PUBLIC_ORIGIN: process.env.PUBLIC_ORIGIN }, { waitUntil(promise) { promise.catch(error => console.error('Background task:', error)); } });
     outgoing.writeHead(response.status, Object.fromEntries(response.headers));
     outgoing.end(Buffer.from(await response.arrayBuffer()));
   } catch (error) {
@@ -84,7 +65,7 @@ const server = http.createServer(async (incoming, outgoing) => {
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`Genesis local preview: http://127.0.0.1:${port}`);
-  console.log('Anonymous by default. Test accounts: /__dev/login?actor=alice or actor=bob; /__dev/logout.');
+  console.log('Create a username/password account to test saved journals. Local records stay under .local/.');
 });
 function stop() { server.close(() => { database.close(); process.exit(0); }); }
 process.once('SIGINT', stop); process.once('SIGTERM', stop);

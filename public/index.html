@@ -74,7 +74,6 @@
         <div class="auth-form-links"><button type="button" class="text-button" id="forgot-password-link" data-auth-mode="forgot">Forgot password?</button><button type="button" class="text-button hidden" id="back-to-login-link" data-auth-mode="login">Back to sign in</button></div>
         <p id="auth-error" class="form-error hidden" role="alert"></p><button class="button primary auth-submit" type="submit"><span data-icon="lock"></span><span id="auth-submit-label">Sign in</span></button>
       </form>
-      <div class="auth-provider" id="auth-provider"><span>OR CONTINUE WITH</span><a class="button secondary" href="/signin-with-chatgpt?return_to=%2F" target="_top">Continue with ChatGPT</a></div>
       <p class="auth-footnote" id="auth-footnote">Your journal stays connected to your account. Your notes stay private.</p>
     </div>
     <div id="auth-recovery-pane" class="hidden">
@@ -85,7 +84,6 @@
   </dialog>
   <dialog id="security-dialog" aria-labelledby="security-title">
     <div class="auth-heading"><span class="auth-mark" data-icon="shield"></span><button type="button" class="icon-button" id="close-security-dialog" aria-label="Close account security" data-icon="x"></button></div><div class="eyebrow">YOUR ACCOUNT</div><h2 id="security-title">A little peace of mind<span class="title-dot">.</span></h2><p class="security-intro" id="security-account-label"></p>
-    <div class="security-link-panel hidden" id="security-enable-panel"><strong>Sign in with a username, too.</strong><p>Add a password to this account. Your existing profile, journal, and images stay together.</p><button type="button" class="button primary" id="enable-password-login"><span data-icon="lock"></span>Enable password login</button></div>
     <div id="security-password-panels">
       <form id="change-password-form"><h3>Change password</h3><label>Current password<input name="current_password" type="password" minlength="15" maxlength="128" required autocomplete="current-password"></label><div class="form-two"><label>New password<input name="password" type="password" minlength="15" maxlength="128" required autocomplete="new-password"></label><label>Confirm password<input name="confirm_password" type="password" minlength="15" maxlength="128" required autocomplete="new-password"></label></div><p class="auth-field-help">15–128 characters. Other signed-in sessions will be signed out.</p><p class="form-error hidden" id="change-password-error" role="alert"></p><button class="button secondary" type="submit">Update password</button></form>
       <form id="regenerate-recovery-form"><h3>Replace recovery code</h3><p>Create a new code if you lost yours or want to replace it. The previous code will stop working.</p><label>Your password<input name="password" type="password" minlength="15" maxlength="128" required autocomplete="current-password"></label><p class="form-error hidden" id="regenerate-recovery-error" role="alert"></p><button class="button secondary" type="submit"><span data-icon="shield"></span>Generate new code</button></form>
