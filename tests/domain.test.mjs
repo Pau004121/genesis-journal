@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {replayTrades, summarizeTrades, roundMoney} from '../worker/domain.js';
+import {replayTrades, summarizeTrades, roundMoney, projectTradesForEvents} from '../worker/domain.js';
 
 const profile = {starting_balance: 10000, risk_percent: 1};
 const trade = (id, date, outcome, extra = {}) => ({id, date, time:'09:00', symbol:'EURUSD', side:'long',
@@ -243,4 +243,46 @@ test('stored partial JSON parses safely and rejects excessive or invalid allocat
   }
   const limit = [...Array(50)].map(() => ({tp_hit: null, pnl: 0}));
   assert.equal(replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0, {partial_closes: limit})]).final_balance, 100);
+});
+
+test('replaying derived parents keeps their original inheritance anchor and interleaved percentage sizing', () => {
+  const partial = actual('a', '2026-01-15', 0, {time: '12:30', partial_closes: [
+    {tp_hit: 2, pnl: 2, date: '2026-02-01', time: '09:00'}, {tp_hit: 1, pnl: 1},
+  ]});
+  const legacy = trade('b', '2026-01-20', 'win');
+  const first = replayTrades({starting_balance: 100}, [partial, legacy]);
+  const replayed = replayTrades({starting_balance: 100}, first.trades);
+  const parent = first.trades.find(row => row.id === 'a');
+  assert.equal(parent.date, '2026-01-15'); assert.equal(parent.time, '12:30');
+  assert.equal(parent.exit_time, '2026-02-01T09:00:00');
+  assert.deepEqual(first.close_events.map(event => [event.trade_id, event.date, event.pnl]),
+    [['a', '2026-01-15', 1], ['b', '2026-01-20', 2.02], ['a', '2026-02-01', 2]]);
+  assert.equal(first.trades.find(row => row.id === 'b').risk_amount, 1.01);
+  assert.deepEqual(replayed.equity, first.equity); assert.deepEqual(replayed.summary, first.summary);
+  assert.deepEqual(replayed.close_events, first.close_events);
+});
+
+test('out-of-order partial rows span a year boundary without moving parent inputs or double counting', () => {
+  const result = replayTrades({starting_balance: 100}, [actual('a', '2026-02-15', 0, {partial_closes: [
+    {tp_hit: 2, pnl: 3, date: '2026-01-01', time: '00:01'},
+    {tp_hit: 1, pnl: 2, date: '2025-12-31', time: '23:59'},
+  ]})]);
+  assert.deepEqual(result.close_events.map(event => [event.date, event.partial_indices, event.balance_after]),
+    [['2025-12-31', [1], 102], ['2026-01-01', [0], 105]]);
+  assert.equal(result.trades[0].date, '2026-02-15'); assert.equal(result.summary.total_trades, 1);
+  const december = projectTradesForEvents(result.trades, result.close_events.filter(event => event.date.startsWith('2025-12')));
+  const january = projectTradesForEvents(result.trades, result.close_events.filter(event => event.date.startsWith('2026-01')));
+  assert.equal(december[0].pnl, 2); assert.equal(january[0].pnl, 3);
+  assert.equal(december[0].lifetime_pnl, 5); assert.deepEqual(december[0].tp_hits, [1]);
+  assert.deepEqual(january[0].partial_closes, [{tp_hit: 2, pnl: 3, date: '2026-01-01', time: '00:01'}]);
+});
+
+test('drawdown percentages follow realized close-event peaks rather than completed parent net order', () => {
+  const partial = actual('a', '2026-11-01', 0, {partial_closes: [
+    {tp_hit: 1, pnl: 100, date: '2026-11-01', time: '09:00'},
+    {tp_hit: 2, pnl: 200, date: '2026-11-03', time: '09:00'},
+  ]});
+  const result = replayTrades({starting_balance: 1000}, [partial, trade('b', '2026-11-02', 'loss')]);
+  assert.equal(result.summary.max_drawdown, 11); assert.equal(result.summary.max_drawdown_pct, 1);
+  assert.equal(result.final_balance, 1289); assert.equal(result.trades.length, 2);
 });

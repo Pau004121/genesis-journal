@@ -1,5 +1,5 @@
 'use strict';
-import { replayTrades as replayJournal, moneyCents } from '../worker/domain.js';
+import { replayTrades as replayJournal, moneyCents, partialCloseTotal } from '../worker/domain.js';
 import { getFxSession,formatClock } from './clock.js';
 
 const paths = {
@@ -240,9 +240,24 @@ function renderCommunity(){
 function metric(label,value,caption,iconName='',valueClass='') {
   return `<div class="metric-card"><div class="metric-label">${escapeHTML(label)}${iconName?icon(iconName):''}</div><div class="metric-value ${valueClass}">${value}</div><div class="metric-caption">${caption}</div></div>`;
 }
-function selectedTrades() { return (state.data?.trades||[]).filter(t=>t.exit_time.startsWith(state.month)); }
+function selectedTrades() { return state.data?.period_trades??(state.data?.trades||[]).filter(t=>t.exit_time.startsWith(state.month)); }
 function totalR(trades) { const known=trades.filter(t=>knownNumber(t.r_multiple));return known.length?known.reduce((total,t)=>total+Number(t.r_multiple),0):null; }
 function rCoverage(trades,field='r_multiple'){return `${trades.filter(t=>knownNumber(t[field])).length} of ${trades.length} trades with ${field==='planned_rr'?'R:R':'R'}`;}
+function allCloseEvents(){
+  if(Array.isArray(state.data?.close_events))return state.data.close_events;
+  return (state.data?.trades||[]).flatMap(trade=>trade.partial_closes?.length?trade.partial_closes.map((close,index)=>{const date=close.date||trade.date||trade.exit_time.slice(0,10),time=close.time||trade.time||trade.exit_time.slice(11,16);return {...close,trade_id:trade.id,partial_index:index,date,time,exit_time:`${date}T${time}:00`,session:trade.session};}):[{...trade,trade_id:trade.id,date:trade.exit_time.slice(0,10),time:trade.exit_time.slice(11,16)}]).sort((a,b)=>a.exit_time.localeCompare(b.exit_time));
+}
+function projectEvents(events){
+  const grouped=new Map();for(const event of events){const id=event.trade_id??event.id;if(!grouped.has(id))grouped.set(id,[]);grouped.get(id).push(event);}
+  return [...grouped].map(([id,closes])=>{const parent=state.data.trades.find(trade=>trade.id===id);if(!parent)return null;
+    const ordered=[...closes].sort((a,b)=>a.exit_time.localeCompare(b.exit_time)),indices=[...new Set(closes.flatMap(close=>close.partial_indices??(close.partial_index!=null?[close.partial_index]:[])))];
+    const subset=indices.map(index=>parent.partial_closes?.[index]).filter(Boolean),pnl=closes.reduce((sum,close)=>sum+moneyCents(close.pnl),0)/100;
+    const projection={...parent,period_pnl:pnl,pnl,lifetime_pnl:parent.pnl,exit_time:ordered.at(-1).exit_time,partial_closes:subset,balance_before:ordered[0].balance_before,balance_after:ordered.at(-1).balance_after};
+    if(parent.partial_closes?.length){delete projection.tp_hits;projection.tp_hit=null;projection.tp_hits=tradeTPHits(subset.length?{partial_closes:subset}:{tp_hits:closes.flatMap(close=>close.tp_hits??[close.tp_hit])});}
+    return projection;
+  }).filter(Boolean).sort((a,b)=>a.exit_time.localeCompare(b.exit_time));
+}
+function spansMonths(trade){const parent=state.data?.trades.find(row=>row.id===trade.id)||trade;const first=parent.first_close_time||parent.entry_time,last=parent.last_close_time||parent.exit_time;return Boolean(first&&last&&first.slice(0,7)!==last.slice(0,7));}
 function tradeTPHits(trade){
   const values=Array.isArray(trade.tp_hits)?trade.tp_hits:trade.partial_closes?.length?trade.partial_closes.map(close=>close.tp_hit):[trade.tp_hit];
   const tags=[...new Set(values.filter(knownNumber).map(Number).filter(value=>Number.isInteger(value)&&value>=0&&value<=1000))].sort((a,b)=>a-b),positive=tags.filter(tag=>tag>0);
@@ -252,7 +267,7 @@ function tradeTPChips(trade){const hits=tradeTPHits(trade);return hits.length?`<
 function tradeTargetSummary(trade){return [knownNumber(trade.r_multiple)?rformat(trade.r_multiple):'',...tradeTPHits(trade).map(tpName)].filter(Boolean).join(' · ')||'Net result';}
 function partialBreakdown(trade){
   if(!trade.partial_closes?.length)return '';
-  return `<div class="partial-breakdown"><div class="partial-breakdown-heading"><strong>Partial closes</strong><span>${trade.partial_closes.length} closes</span></div>${trade.partial_closes.map(close=>`<div class="partial-breakdown-row"><span>${close.tp_hit===0?'Other close / SL':escapeHTML(tpName(close.tp_hit))}</span><strong class="${tone(close.pnl)}">${usd(close.pnl,true)}</strong></div>`).join('')}<div class="partial-breakdown-total"><span>Total net P&L</span><strong class="${tone(trade.pnl)}">${usd(trade.pnl,true)}</strong></div></div>`;
+  return `<div class="partial-breakdown"><div class="partial-breakdown-heading"><strong>Partial closes</strong><span>${trade.partial_closes.length} closes</span></div>${trade.partial_closes.map(close=>`<div class="partial-breakdown-row"><span>${close.tp_hit===0?'Other close / SL':escapeHTML(tpName(close.tp_hit))}<small class="partial-close-datetime">${fullDate((close.date||trade.date||trade.entry_time.slice(0,10))+'T12:00:00')} · ${escapeHTML(close.time||trade.time||trade.entry_time.slice(11,16))}</small></span><strong class="${tone(close.pnl)}">${usd(close.pnl,true)}</strong></div>`).join('')}<div class="partial-breakdown-total"><span>Total net P&L</span><strong class="${tone(trade.pnl)}">${usd(trade.pnl,true)}</strong></div></div>`;
 }
 function detailRow(label,value) { return `<div class="detail-row"><span>${escapeHTML(label)}</span><strong>${value}</strong></div>`; }
 function statRow(label,value,cls='') { return `<div class="stat-row"><span>${escapeHTML(label)}</span><strong class="${cls}">${value}</strong></div>`; }
@@ -274,9 +289,9 @@ function renderOverview() {
   $('#calendar-title').textContent=monthTitle(state.month);
   $('#calendar-summary').innerHTML=`<div><small>MONTH P&L</small><strong class="${tone(s.net_profit)}">${usd(s.net_profit,true)}</strong></div><div><small>WIN / LOSS</small><strong><span class="positive">${s.wins}</span> <span style="color:#496c54">/</span> <span class="negative">${s.losses}</span></strong></div><div><small>WIN RATE</small><strong>${num(s.win_rate,1)}%</strong></div><div><small>NET R</small><strong class="${tone(monthlyR)}">${rformat(monthlyR)}</strong></div>`;
   renderCalendar(); renderEquity();
-  $('#stats-month-label').textContent=`${monthTitle(state.month)} · Results after execution costs`;
+  $('#stats-month-label').textContent=`${monthTitle(state.month)} · Win/loss uses this month’s portion of each trade`;
   $('#statistics').innerHTML=[
-    statRow('Total closed trades',num(s.total_trades,0)),statRow('Win rate',`${num(s.win_rate)}%`),statRow('Net R-multiple',rformat(monthlyR),tone(monthlyR)),
+    statRow('Trades with closes',num(s.total_trades,0)),statRow('Win rate',`${num(s.win_rate)}%`),statRow('Net R-multiple',rformat(monthlyR),tone(monthlyR)),
     statRow('Winning trades',num(s.wins,0),'positive'),statRow('Average win',usd(s.avg_win,true),'positive'),statRow(`Average R:R (${rCoverage(trades,'planned_rr')})`,rrformat(s.avg_rr)),
     statRow('Losing trades',num(s.losses,0),'negative'),statRow('Average loss',usd(s.avg_loss,true),'negative'),statRow('Average win / loss size',s.realized_rr==null?'—':`${num(s.realized_rr)} : 1`),
     statRow('Breakeven trades',num(s.breakeven,0)),statRow('Best trade',usd(s.best_trade,true),tone(s.best_trade)),statRow('Expectancy / trade',usd(s.expectancy,true),tone(s.expectancy)),
@@ -308,35 +323,32 @@ function renderCalendar() {
     const day=daily.get(key), cls=day?(day.pnl>0?'gain':day.pnl<0?'loss':''):'';
     cells+=`<button class="calendar-day ${current?'':'other-month'} ${cls} ${key===today?'today':''}" data-day="${key}" ${current?'':'disabled'} aria-label="${fullDate(key+'T12:00:00')}${!current?', outside selected month':day?`, ${usd(day.pnl,true)}, ${day.trades} trades`:', no trades'}"><span class="day-number">${d.getDate()}</span>${day?`<strong class="${tone(day.pnl)}"><span class="amount-full">${usd(day.pnl,true)}</span><span class="amount-compact">${usd(day.pnl,true,0)}</span></strong><small>${day.trades} ${day.trades===1?'trade':'trades'}${knownNumber(day.r_multiple)?`<span class="day-r">${rformat(day.r_multiple)}</span>`:''}</small>`:''}</button>`;
     if (i%7===6) {
-      let pnl=0,trades=0;
-      for(let k=i-6;k<=i;k++) { const date=new Date(year,month-1,k-shift+1,12); const row=daily.get(`${year}-${String(month).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`); if(date.getMonth()===month-1&&row){pnl+=row.pnl;trades+=row.trades;} }
+      let cents=0;const weekDates=new Set();
+      for(let k=i-6;k<=i;k++){const date=new Date(year,month-1,k-shift+1,12),key=`${year}-${String(month).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;if(date.getMonth()===month-1){weekDates.add(key);const row=daily.get(key);if(row)cents+=moneyCents(row.pnl);}}
+      const weekEvents=allCloseEvents().filter(event=>weekDates.has(event.exit_time.slice(0,10))),trades=new Set(weekEvents.map(event=>event.trade_id??event.id)).size,pnl=cents/100;
       cells+=`<div class="week-total"><span class="week-label">WEEK ${Math.floor(i/7)+1}</span><strong class="${tone(pnl)}">${trades?usd(pnl,true):'—'}</strong><small>${trades} ${trades===1?'trade':'trades'}</small></div>`;
     }
   }
   $('#calendar-grid').innerHTML=cells;
 }
 function equityForRange() {
-  if(state.range==='month') return {points:state.data.equity,trades:selectedTrades()};
-  const all=[...state.data.trades].sort((a,b)=>a.exit_time.localeCompare(b.exit_time));
-  const end=new Date(`${monthDate(1)}-01T00:00:00`), start=new Date(end);
-  if(state.range==='7d') start.setDate(start.getDate()-7);
-  else if(state.range==='3m') start.setMonth(start.getMonth()-3);
-  else start.setTime(new Date((all[0]?.entry_time||`${state.month}-01`)).getTime());
-  let running=state.data.account.initial_balance;
-  for(const t of all)if(new Date(t.exit_time)<start)running+=t.pnl;
-  const trades=all.filter(t=>new Date(t.exit_time)>=start&&new Date(t.exit_time)<end);
-  const points=[{date:start.toISOString(),value:running}];
-  for(const t of trades){running+=t.pnl;points.push({date:t.exit_time,value:running});}
-  return {points,trades};
+  const all=allCloseEvents();
+  if(state.range==='month')return {points:state.data.equity,trades:selectedTrades(),events:all.filter(event=>event.exit_time.startsWith(state.month))};
+  const end=new Date(`${monthDate(1)}-01T00:00:00`),start=new Date(end);
+  if(state.range==='7d')start.setDate(start.getDate()-7);else if(state.range==='3m')start.setMonth(start.getMonth()-3);else start.setTime(new Date(all[0]?.exit_time||`${state.month}-01T00:00:00`).getTime());
+  let running=moneyCents(state.data.account.initial_balance);for(const event of all)if(new Date(event.exit_time)<start)running+=moneyCents(event.pnl);
+  const events=all.filter(event=>new Date(event.exit_time)>=start&&new Date(event.exit_time)<end),points=[{date:start.toISOString(),value:running/100}];
+  for(const event of events){running+=moneyCents(event.pnl);points.push({date:event.exit_time,value:running/100});}
+  return {points,trades:projectEvents(events),events};
 }
 function renderEquity() {
   if(!state.data)return;
-  const {points,trades}=equityForRange();
+  const {points,trades,events}=equityForRange();
   const pnl=trades.reduce((s,t)=>s+t.pnl,0), start=points[0]?.value??state.data.account.initial_balance;
   $('#chart-value').textContent=usd(pnl,true); $('#chart-value').className=tone(pnl);
   $('#chart-change').textContent=start>0?`${pnl>=0?'+':'−'}${num(Math.abs(pnl/start*100))}%`:'—';
   $('#chart-change').className=`badge ${pnl<0?'negative':''}`;
-  $('#chart-count').textContent=`${trades.length} ${trades.length===1?'trade':'trades'} in this period`;
+  $('#chart-count').textContent=`${trades.length} ${trades.length===1?'trade':'trades'} · ${events.reduce((sum,event)=>sum+(event.close_count??(event.partial_indices?.length||1)),0)} recorded closes`;
   drawChart($('#equity-chart'),points,{id:'main',empty:!trades.length});
 }
 function drawChart(container,points,{id='equity',empty=false}={}) {
@@ -361,15 +373,15 @@ function drawChart(container,points,{id='equity',empty=false}={}) {
 }
 function tradeTable(trades,detailed=true) {
   if(!trades.length)return `<div class="empty-table">${icon('book')}<strong>No trades to show</strong><p>Choose another month, adjust your filters, or run a backtest.</p></div>`;
-  return `<div class="table-scroll"><table><thead><tr><th>INSTRUMENT</th><th>SIDE</th><th>DATE & TIME</th><th>SESSION</th>${detailed?'<th>ENTRY / EXIT</th>':''}<th>PLANNED R:R</th><th>TP HIT</th><th>RESULT</th><th>NET R</th><th>NET P&L</th></tr></thead><tbody>${trades.map(t=>{
+  return `<div class="table-scroll"><table><thead><tr><th>INSTRUMENT</th><th>SIDE</th><th>DATE & TIME</th><th>SESSION</th>${detailed?'<th>ENTRY / EXIT</th>':''}<th>PLANNED R:R</th><th>TP HIT</th><th>RESULT</th><th>NET R</th><th>${trades.some(trade=>trade.period_pnl!=null)?'MONTH P&L':'NET P&L'}</th></tr></thead><tbody>${trades.map(t=>{
     const long=['long','buy'].includes(t.side.toLowerCase()),priceDigits=['XAUUSD','BTCUSD'].includes(t.symbol)?2:5;
-    return `<tr data-trade="${escapeHTML(t.id)}" tabindex="0" aria-label="View ${escapeHTML(t.symbol)} trade ${escapeHTML(t.id)}"><td><strong>${escapeHTML(t.symbol)}</strong><small>${escapeHTML(t.id)}${t.source==='manual'?' · Manual':''}</small></td><td><span class="side-badge ${long?'':'short'}">${icon(long?'trending-up':'trending-down')}${long?'Long':'Short'}</span></td><td>${fullDate(t.exit_time)}<small>${time(t.exit_time)}</small></td><td>${sessionChip(t.session)}</td>${detailed?`<td>${t.entry_price==null?'—':num(t.entry_price,priceDigits)}<small>${t.exit_price==null?'—':num(t.exit_price,priceDigits)}</small></td>`:''}<td>${rrformat(t.planned_rr)}</td><td>${tradeTPChips(t)}${t.fib_target?`<small class="trade-fib-target">Fib ${escapeHTML(t.fib_target)}</small>`:''}</td><td><span class="result-badge ${t.pnl<0?'loss':t.pnl===0?'even':''}">${t.pnl>0?'WIN':t.pnl<0?'LOSS':'EVEN'}</span></td><td><span class="r-badge ${tone(t.r_multiple)}">${rformat(t.r_multiple)}</span></td><td><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong></td></tr>`;
+    return `<tr data-trade="${escapeHTML(t.id)}" tabindex="0" aria-label="View ${escapeHTML(t.symbol)} trade ${escapeHTML(t.id)}"><td><strong>${escapeHTML(t.symbol)}</strong><small>${escapeHTML(t.id)}${t.source==='manual'?' · Manual':''}</small></td><td><span class="side-badge ${long?'':'short'}">${icon(long?'trending-up':'trending-down')}${long?'Long':'Short'}</span></td><td>${fullDate(t.exit_time)}<small>${time(t.exit_time)}</small></td><td>${sessionChip(t.session)}</td>${detailed?`<td>${t.entry_price==null?'—':num(t.entry_price,priceDigits)}<small>${t.exit_price==null?'—':num(t.exit_price,priceDigits)}</small></td>`:''}<td>${rrformat(t.planned_rr)}</td><td>${tradeTPChips(t)}${t.fib_target?`<small class="trade-fib-target">Fib ${escapeHTML(t.fib_target)}</small>`:''}</td><td><span class="result-badge ${t.pnl<0?'loss':t.pnl===0?'even':''}">${t.pnl>0?'WIN':t.pnl<0?'LOSS':'EVEN'}</span></td><td><span class="r-badge ${tone(t.r_multiple)}">${rformat(t.r_multiple)}</span></td><td><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong>${t.period_pnl!=null&&spansMonths(t)?`<small class="period-trade-total">Trade total ${usd(t.lifetime_pnl,true)}</small>`:''}</td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
 function renderJournal() {
   if(!state.data)return; const s=state.data.summary,trades=selectedTrades();
   $('#journal-month').value=state.month;
-  $('#journal-summary').innerHTML=[metric('Net profit / loss',usd(s.net_profit,true),monthTitle(state.month),'trending-up',tone(s.net_profit)),metric('Wins / losses',`${s.wins}<span style="color:#53725d;margin:0 7px">/</span>${s.losses}`,`${s.total_trades} closed trades`,'list'),metric('Net R-multiple',rformat(totalR(trades)),rCoverage(trades),'target',tone(totalR(trades))),metric('Planned reward : risk',rrformat(s.avg_rr),rCoverage(trades,'planned_rr'),'sliders')].join('');
+  $('#journal-summary').innerHTML=[metric('Net profit / loss',usd(s.net_profit,true),monthTitle(state.month),'trending-up',tone(s.net_profit)),metric('Wins / losses',`${s.wins}<span style="color:#53725d;margin:0 7px">/</span>${s.losses}`,`${s.total_trades} trades with closes`,'list'),metric('Net R-multiple',rformat(totalR(trades)),rCoverage(trades),'target',tone(totalR(trades))),metric('Planned reward : risk',rrformat(s.avg_rr),rCoverage(trades,'planned_rr'),'sliders')].join('');
   const filtered=trades.filter(t=>(state.filter==='all'||(state.filter==='wins'?t.pnl>0:t.pnl<0))&&(state.sessionFilter==='all'||(t.session||'unspecified')===state.sessionFilter)&&`${t.id} ${t.symbol} ${t.side} ${t.strategy} ${sessionName(t.session)} ${tradeTPHits(t).map(tpName).join(' ')} ${t.fib_target||''}`.toLowerCase().includes(state.search.toLowerCase()));
   $('#journal-trades').innerHTML=tradeTable([...filtered].reverse());
   $('#journal-result-count').textContent=`${filtered.length} of ${trades.length} trades · ${state.data.account.display_name}`;
@@ -390,8 +402,8 @@ function openTrade(id) {
   showDrawer(`<div class="drawer-title"><h2>${escapeHTML(t.symbol)}</h2><span class="side-badge ${long?'':'short'}">${long?'LONG':'SHORT'}</span><span class="result-badge ${t.pnl<0?'loss':t.pnl===0?'even':''}">${t.pnl>0?'WIN':t.pnl<0?'LOSS':'EVEN'}</span></div><p class="drawer-subtitle">${escapeHTML(t.id)} · ${fullDate(t.exit_time)}</p><div class="drawer-pnl"><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong><p>Net realized P&L · after execution costs</p></div><div class="drawer-stats"><div class="drawer-stat"><span>Realized R-multiple</span><strong class="${tone(t.r_multiple)}">${rformat(t.r_multiple)}</strong></div><div class="drawer-stat"><span>Planned risk : reward</span><strong>${rrformat(t.planned_rr)}</strong></div></div><div class="risk-visual"><span style="width:${t.planned_rr/(1+t.planned_rr)*100}%"></span></div><div class="risk-legend"><span>Risk ${usd(t.risk_amount)}</span><span>Target ${usd(t.risk_amount*t.planned_rr)}</span></div><div style="margin-top:22px">${detailRow('Entry price',num(t.entry_price,digits))}${detailRow('Exit price',num(t.exit_price,digits))}${detailRow('Stop loss',num(t.stop_loss,digits))}${detailRow('Take profit',num(t.take_profit,digits))}${detailRow('Position size',`${num(t.quantity,2)} units`)}${detailRow('Entry time',`${shortDate(t.entry_time)} · ${time(t.entry_time)}`)}${detailRow('Exit time',`${shortDate(t.exit_time)} · ${time(t.exit_time)}`)}${detailRow('Time in market',durationLabel)}${detailRow('Exit reason',escapeHTML(reasons[t.exit_reason]||t.exit_reason))}${detailRow('Strategy',escapeHTML(t.strategy==='sma'?'SMA crossover':t.strategy==='rsi'?'RSI mean reversion':t.strategy))}${(t.commission_paid??t.commission)!=null?detailRow('Total commission',usd(t.commission_paid??t.commission)):''}</div><div class="trade-explanation">R-multiple is net P&L divided by the initial amount at risk. A result of <strong>+2R</strong> earns twice the risk; <strong>−1R</strong> loses one unit of risk. Planned R:R is set before the trade.</div>`);
 }
 function openDay(day) {
-  const trades=(state.data?.trades||[]).filter(t=>t.exit_time.startsWith(day)),pnl=trades.reduce((sum,t)=>sum+t.pnl,0),wins=trades.filter(t=>t.pnl>0).length,losses=trades.filter(t=>t.pnl<0).length;
-  showDrawer(`<div class="drawer-title"><h2>${fullDate(day+'T12:00:00')}</h2></div><p class="drawer-subtitle">Daily performance · ${escapeHTML(state.data.account.display_name)}</p><div class="drawer-pnl"><strong class="${tone(pnl)}">${usd(pnl,true)}</strong><p>${trades.length} closed trades · ${wins} wins · ${losses} losses</p></div><div class="drawer-stats"><div class="drawer-stat"><span>Net R-multiple</span><strong class="${tone(totalR(trades))}">${rformat(totalR(trades))}</strong></div><div class="drawer-stat"><span>Win rate</span><strong>${num(trades.length?wins/trades.length*100:0,1)}%</strong></div></div>${trades.length?`<div class="day-trade-list">${trades.map(t=>`<button class="day-trade" data-trade="${escapeHTML(t.id)}"><div><strong>${escapeHTML(t.symbol)} <span class="muted">· ${escapeHTML(t.side)}</span></strong><small>${time(t.exit_time)} · ${escapeHTML(sessionName(t.session))}</small></div><div><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong><small>${escapeHTML(tradeTargetSummary(t))}</small></div></button>`).join('')}</div>`:`<div class="empty-table">${icon('calendar')}<strong>A quiet day.</strong><p>No closed trades were recorded on this date.</p></div>`}`,'A DAY IN REVIEW');
+  const events=allCloseEvents().filter(close=>close.exit_time.startsWith(day)),trades=projectEvents(events),pnl=events.reduce((sum,close)=>sum+moneyCents(close.pnl),0)/100,wins=trades.filter(trade=>trade.pnl>0).length,losses=trades.filter(trade=>trade.pnl<0).length;
+  showDrawer(`<div class="drawer-title"><h2>${fullDate(day+'T12:00:00')}</h2></div><p class="drawer-subtitle">Daily closes · ${escapeHTML(state.data.account.display_name)}</p><div class="drawer-pnl"><strong class="${tone(pnl)}">${usd(pnl,true)}</strong><p>${trades.length} trades · ${events.reduce((sum,event)=>sum+(event.close_count??(event.partial_indices?.length||1)),0)} closes · ${wins} wins · ${losses} losses for this day</p></div><div class="drawer-stats"><div class="drawer-stat"><span>Net R-multiple</span><strong class="${tone(totalR(trades))}">${rformat(totalR(trades))}</strong></div><div class="drawer-stat"><span>Win rate</span><strong>${num(trades.length?wins/trades.length*100:0,1)}%</strong></div></div>${trades.length?`<div class="day-trade-list">${trades.map(trade=>`<button class="day-trade" data-trade="${escapeHTML(trade.id)}"><div><strong>${escapeHTML(trade.symbol)} <span class="muted">· ${escapeHTML(trade.side)}</span></strong><small>${time(trade.exit_time)} · ${escapeHTML(sessionName(trade.session))}</small><small>${escapeHTML(tradeTargetSummary(trade))}</small></div><div><strong class="${tone(trade.pnl)}">${usd(trade.pnl,true)}</strong><small>This day’s portion</small>${spansMonths(trade)?`<small>Trade total ${usd(trade.lifetime_pnl,true)}</small>`:''}</div></button>`).join('')}</div>`:`<div class="empty-table">${icon('calendar')}<strong>A quiet day.</strong><p>No closes were recorded on this date.</p></div>`}`,'A DAY IN REVIEW');
   if(state.data.is_owner)$('#drawer-content').insertAdjacentHTML('beforeend',`<button class="button primary day-add-trade" data-add-trade="${day}">${icon('plus')}Add trade for this day</button>`);
 }
 function renderBacktestResult() {
@@ -407,11 +419,11 @@ function updateTPFields(){
   const custom=manualResultMode==='single'&&$('#manual-tp-hit').value==='custom';$('#custom-tp-field').classList.toggle('hidden',!custom);$('#custom-tp-number').disabled=!custom;$('#custom-tp-number').required=custom;
 }
 function capturePartialDraft(){
-  partialCloseDraft=$$('#partial-close-rows .partial-close-row').map(row=>({tp:row.querySelector('.partial-tp').value,custom:row.querySelector('.partial-custom-tp').value,pnl:row.querySelector('.partial-pnl').value}));
+  partialCloseDraft=$$('#partial-close-rows .partial-close-row').map(row=>({tp:row.querySelector('.partial-tp').value,custom:row.querySelector('.partial-custom-tp').value,pnl:row.querySelector('.partial-pnl').value,date:row.querySelector('.partial-date').value,time:row.querySelector('.partial-time').value}));
 }
 function partialTargetOptions(value){return `<option value="" ${value===''?'selected':''}>Not recorded</option><option value="0" ${value==='0'?'selected':''}>Other close / SL</option>`+Array.from({length:10},(_,i)=>`<option value="${i+1}" ${value===String(i+1)?'selected':''}>TP ${i+1}</option>`).join('')+`<option value="custom" ${value==='custom'?'selected':''}>Another TP…</option>`;}
 function renderPartialCloses(){
-  $('#partial-close-rows').innerHTML=partialCloseDraft.map((close,index)=>`<div class="partial-close-row" data-partial-index="${index}"><div class="partial-close-label">Close ${index+1}</div><label>TP / close<select class="partial-tp" aria-label="Close ${index+1} target">${partialTargetOptions(close.tp)}</select></label><label class="partial-custom-field ${close.tp==='custom'?'':'hidden'}">TP number<input class="partial-custom-tp" type="number" min="11" max="1000" step="1" value="${escapeHTML(close.custom||'')}" ${close.tp==='custom'?'required':'disabled'} aria-label="Close ${index+1} custom TP number"></label><label class="partial-amount-label">Net profit / loss ($)<input class="partial-pnl" type="number" step="0.01" required value="${escapeHTML(close.pnl)}" placeholder="+5.40 or -1.25" aria-label="Close ${index+1} net profit or loss"></label><button type="button" class="icon-button remove-partial-close" data-remove-close="${index}" aria-label="Remove close ${index+1}" ${partialCloseDraft.length===1?'disabled':''}>${icon('x')}</button></div>`).join('');
+  $('#partial-close-rows').innerHTML=partialCloseDraft.map((close,index)=>`<div class="partial-close-row" data-partial-index="${index}"><div class="partial-close-label">Close ${index+1}</div><label>TP / close<select class="partial-tp" aria-label="Close ${index+1} target">${partialTargetOptions(close.tp)}</select></label><label class="partial-custom-field ${close.tp==='custom'?'':'hidden'}">TP number<input class="partial-custom-tp" type="number" min="11" max="1000" step="1" value="${escapeHTML(close.custom||'')}" ${close.tp==='custom'?'required':'disabled'} aria-label="Close ${index+1} custom TP number"></label><label class="partial-date-field">Close date<input class="partial-date" type="date" min="1900-01-01" max="2100-12-31" required value="${escapeHTML(close.date??$('#manual-trade-form').elements.namedItem('date').value)}" aria-label="Close ${index+1} date"></label><label class="partial-time-field">Close time<input class="partial-time" type="time" required value="${escapeHTML(close.time??$('#manual-trade-form').elements.namedItem('time').value)}" aria-label="Close ${index+1} time"></label><label class="partial-amount-label">Net profit / loss ($)<input class="partial-pnl" type="number" step="0.01" required value="${escapeHTML(close.pnl)}" placeholder="+5.40 or -1.25" aria-label="Close ${index+1} net profit or loss"></label><button type="button" class="icon-button remove-partial-close" data-remove-close="${index}" aria-label="Remove close ${index+1}" ${partialCloseDraft.length===1?'disabled':''}>${icon('x')}</button></div>`).join('');
   $('#partial-close-count').textContent=`${partialCloseDraft.length} / 50`;$('#add-partial-close').disabled=partialCloseDraft.length>=50;
   $$('#partial-close-rows input,#partial-close-rows select').forEach(field=>{field.disabled=manualResultMode!=='partial'||(field.matches('.partial-custom-tp')&&!field.closest('.partial-close-row').querySelector('.partial-tp').value.includes('custom'));});
 }
@@ -420,14 +432,16 @@ function readPartialCloses(){
   return partialCloseDraft.map(close=>{if(close.pnl.trim()===''||!Number.isFinite(Number(close.pnl)))throw new Error('Enter the net profit or loss for every close.');
     const target=close.tp==='custom'?Number(close.custom):close.tp===''?null:Number(close.tp);
     if(target!==null&&(!Number.isInteger(target)||target<0||target>1000||(close.tp==='custom'&&(close.custom===''||target<11))))throw new Error('Choose a valid TP number for every close.');
-    return {tp_hit:target,pnl:moneyCents(Number(close.pnl))/100};});
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(close.date)||!Number.isFinite(new Date(close.date+'T00:00:00Z').getTime())||new Date(close.date+'T00:00:00Z').toISOString().slice(0,10)!==close.date)throw new Error('Choose a valid date for every close.');
+    if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(close.time))throw new Error('Choose a valid time for every close.');
+    return {tp_hit:target,pnl:moneyCents(Number(close.pnl))/100,date:close.date,time:close.time};});
 }
 function applyResultMode(){
   const partial=manualResultMode==='partial';$$('[data-result-mode]').forEach(button=>{const active=button.dataset.resultMode===manualResultMode;button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));});
   $('#partial-closes-panel').classList.toggle('hidden',!partial);$('#single-tp-field').classList.toggle('hidden',partial);$('#manual-tp-hit').disabled=partial;$('.trade-target-fields').classList.toggle('partial-mode',partial);
   const input=$('#manual-trade-form').elements.namedItem('actual_pnl');input.readOnly=partial;input.required=!partial;
   $('#actual-pnl-caption').textContent=partial?'Total net profit / loss ($)':'Net profit / loss ($)';
-  $('#manual-result-help').textContent=partial?'Your closes add up to one trade result. Include any remaining close or stop-loss amount in the list.':'Enter the net amount after fees: +5.40 profit or -2.25 loss. Enter 0 for breakeven.';
+  $('#manual-result-help').textContent=partial?'Your closes add up to one trade result. Each close appears on its own calendar date. Include any remaining close or stop-loss amount.':'Enter the net amount after fees: +5.40 profit or -2.25 loss. Enter 0 for breakeven.';
   renderPartialCloses();updateTPFields();
 }
 function setResultMode(mode){
@@ -435,7 +449,7 @@ function setResultMode(mode){
   if(mode==='partial'){
     let draftTotal=null;try{draftTotal=partialCloseDraft.reduce((sum,close)=>sum+moneyCents(Number(close.pnl)),0);}catch{}
     let currentTotal=null;try{if(input.value.trim()!=='')currentTotal=moneyCents(Number(input.value));}catch{}
-    if(!partialCloseDraft.length||draftTotal!==currentTotal){const target=$('#manual-tp-hit').value;partialCloseDraft=[{tp:target,custom:target==='custom'?$('#custom-tp-number').value:'',pnl:input.value}];}
+    if(!partialCloseDraft.length||draftTotal!==currentTotal){const target=$('#manual-tp-hit').value;partialCloseDraft=[{tp:target,custom:target==='custom'?$('#custom-tp-number').value:'',pnl:input.value,date:$('#manual-trade-form').elements.namedItem('date').value,time:$('#manual-trade-form').elements.namedItem('time').value}];}
   }else{
     capturePartialDraft();let sum=0;for(const close of partialCloseDraft)if(close.pnl.trim()!==''&&Number.isFinite(Number(close.pnl)))sum+=moneyCents(Number(close.pnl));input.value=String(sum/100);
     const targets=partialCloseDraft.map(close=>close.tp==='custom'?Number(close.custom):close.tp===''?null:Number(close.tp)).filter(knownNumber),positive=targets.filter(target=>target>0),highest=positive.length?Math.max(...positive):targets.includes(0)?0:null;
@@ -446,28 +460,32 @@ function setResultMode(mode){
 function openManualForm(day='',trade=null){
   if(!state.data?.is_owner){openProfileForm();return;}closeDrawer();
   const form=$('#manual-trade-form');form.reset();manualEditId=trade?.id||null;pendingImages.forEach(item=>URL.revokeObjectURL(item.url));pendingImages=[];manualImages=trade?.images||[];renderManualImages();
-  manualResultMode=trade?.partial_closes?.length?'partial':'single';partialCloseDraft=(trade?.partial_closes||[]).map(close=>({tp:close.tp_hit==null?'':close.tp_hit>10?'custom':String(close.tp_hit),custom:close.tp_hit>10?String(close.tp_hit):'',pnl:String(close.pnl)}));
+  manualResultMode=trade?.partial_closes?.length?'partial':'single';partialCloseDraft=(trade?.partial_closes||[]).map(close=>({tp:close.tp_hit==null?'':close.tp_hit>10?'custom':String(close.tp_hit),custom:close.tp_hit>10?String(close.tp_hit):'',pnl:String(close.pnl),date:close.date||trade.date||trade.entry_time.slice(0,10),time:close.time||trade.time||trade.entry_time.slice(11,16)}));
   $('#manual-profile-target').innerHTML=`${icon('book')}<span>${escapeHTML(state.ownProfile.display_name)} <small>@${escapeHTML(state.ownProfile.handle)}</small></span>`;
   const localToday=new Date().toLocaleDateString('en-CA'),defaultDay=day||(localToday.startsWith(state.month)?localToday:`${state.month}-01`);manualDefaultDay=defaultDay;
-  form.elements.namedItem('date').value=trade?trade.exit_time.slice(0,10):defaultDay;form.elements.namedItem('actual_pnl').value=trade?(trade.actual_pnl_input??trade.pnl):'';
-  if(trade){for(const key of ['symbol','side','planned_rr','notes','session','fib_target'])form.elements.namedItem(key).value=trade[key]??'';form.elements.namedItem('time').value=trade.exit_time.slice(11,16);form.elements.namedItem('session').value=trade.session||'unspecified';$('#manual-tp-hit').value=trade.tp_hit==null?'':trade.tp_hit>10?'custom':String(trade.tp_hit);if(trade.tp_hit>10)$('#custom-tp-number').value=trade.tp_hit;}
+  form.elements.namedItem('date').value=trade?(trade.date||trade.entry_time.slice(0,10)):defaultDay;form.elements.namedItem('actual_pnl').value=trade?(trade.actual_pnl_input??trade.pnl):'';
+  if(trade){for(const key of ['symbol','side','planned_rr','notes','session','fib_target'])form.elements.namedItem(key).value=trade[key]??'';form.elements.namedItem('time').value=trade.time||trade.entry_time.slice(11,16);form.elements.namedItem('session').value=trade.session||'unspecified';$('#manual-tp-hit').value=trade.tp_hit==null?'':trade.tp_hit>10?'custom':String(trade.tp_hit);if(trade.tp_hit>10)$('#custom-tp-number').value=trade.tp_hit;}
   $('.manual-intro').textContent=trade&&trade.actual_pnl_input==null?'Saving this historical trade records the net profit or loss shown below as its actual result.':'Enter a full result or each partial close. The total updates your balance as one trade.';
   $('#manual-dialog-title').innerHTML=trade?'Edit your trade<span class="title-dot">.</span>':'Log a trade<span class="title-dot">.</span>';
   $('#manual-reset-label').textContent=trade?'Revert changes':'Reset form';$('#manual-reset-help').textContent=trade?'Reloads this saved trade':'Clears unsaved changes';
   $('#manual-save-label').textContent=trade?'Save changes':'Save trade';$('#manual-error').classList.add('hidden');applyResultMode();updateManualPreview();if(!$('#manual-trade-dialog').open)$('#manual-trade-dialog').showModal();
 }
 function updateManualPreview(){
-  const form=$('#manual-trade-form'),pnlInput=form.elements.namedItem('actual_pnl');let amount=Number(pnlInput.value),partialError='';
-  $$('#partial-close-rows .partial-pnl').forEach(input=>input.setCustomValidity(''));
-  if(manualResultMode==='partial'){try{const rows=readPartialCloses();amount=rows.reduce((sum,close)=>sum+moneyCents(close.pnl),0)/100;pnlInput.value=String(amount);}catch(error){partialError=error.message;pnlInput.value='';}}
-  const stamp=`${form.elements.namedItem('date').value}T${form.elements.namedItem('time').value||'12:00'}:00`;
-  const edited=(state.data?.trades||[]).find(t=>t.id===manualEditId),created=edited?.created_at||'';
-  const prior=(state.data?.trades||[]).filter(t=>t.id!==manualEditId&&(t.exit_time<stamp||(t.exit_time===stamp&&(!manualEditId||(t.created_at||'')<created||((t.created_at||'')===created&&String(t.id)<String(manualEditId))))));
-  let before=state.data?.profile.starting_balance||0,priorError='';try{before=replayJournal(state.data?.profile||{starting_balance:10000,risk_percent:1},prior).final_balance;}catch(error){priorError=`Earlier trades cannot be recalculated for this date: ${error.message||'Check the earlier entries or choose another date.'}`;}
-  let valid=!priorError&&!partialError&&pnlInput.value.trim()!==''&&Number.isFinite(amount),pnl=0,after=before,message=priorError||partialError||'Enter your net profit or loss after fees.';
-  pnlInput.setCustomValidity(manualResultMode==='single'?priorError:'');if(manualResultMode==='partial'&&priorError)$('#partial-close-rows .partial-pnl')?.setCustomValidity(priorError);
-  if(valid){try{const cents=moneyCents(amount),afterCents=moneyCents(before)+cents;if(!Number.isSafeInteger(afterCents))throw new Error('Choose a smaller amount.');pnl=cents/100;after=afterCents/100;message=`${pnl>0?'Win':pnl<0?'Loss':'Breakeven'} · Balance before: ${usd(before)}. ${manualResultMode==='partial'?`${partialCloseDraft.length} closes combine into one trade.`:'Your net result updates the balance.'}`;}catch{valid=false;message='Enter a valid net profit or loss amount.';pnlInput.setCustomValidity(message);}}
-  $('#manual-preview').innerHTML=`<div><span>Net result</span><strong class="${tone(pnl)}">${valid?usd(pnl,true):'—'}</strong></div><div><span>Balance after</span><strong>${valid?usd(after):'—'}</strong></div><span class="manual-preview-icon">${icon(pnl>0?'trending-up':pnl<0?'trending-down':'target')}</span><small class="risk-preview-note">${escapeHTML(message)}</small>`;
+  const form=$('#manual-trade-form'),pnlInput=form.elements.namedItem('actual_pnl');let amount=Number(pnlInput.value),rows=[],previewError='';
+  $$('#partial-close-rows .partial-pnl').forEach(input=>input.setCustomValidity(''));pnlInput.setCustomValidity('');
+  if(manualResultMode==='partial'){try{rows=readPartialCloses();amount=partialCloseTotal(rows);pnlInput.value=String(amount);}catch(error){previewError=error.message;pnlInput.value='';}}
+  let valid=!previewError&&pnlInput.value.trim()!==''&&Number.isFinite(amount),pnl=0,before=0,after=0,message=previewError||'Enter your net profit or loss after fees.';
+  if(valid){try{
+    const edited=state.data.trades.find(trade=>trade.id===manualEditId),id=manualEditId||'__journal_preview__',rr=form.elements.namedItem('planned_rr').value;
+    const candidate={...edited,id,date:form.elements.namedItem('date').value,time:form.elements.namedItem('time').value,created_at:edited?.created_at||'9999-12-31T23:59:59.999Z',symbol:form.elements.namedItem('symbol').value,side:form.elements.namedItem('side').value,session:form.elements.namedItem('session').value,source:'manual',actual_pnl_input:manualResultMode==='partial'?null:amount,actual_planned_rr_input:rr===''?null:Number(rr),partial_closes:manualResultMode==='partial'?rows:[],risk_amount_input:null};
+    const selectedTP=$('#manual-tp-hit').value;candidate.tp_hit=selectedTP==='custom'?Number($('#custom-tp-number').value):selectedTP===''?null:Number(selectedTP);
+    for(const field of ['entry_time','exit_time','first_close_time','last_close_time','partial_closes_json'])delete candidate[field];
+    const ledger=replayJournal(state.data.profile,[...state.data.trades.filter(trade=>trade.id!==manualEditId),candidate]),events=ledger.close_events?.filter(event=>event.trade_id===id),derived=ledger.trades.find(trade=>trade.id===id);
+    if(!events?.length)throw new Error('The close timeline preview is unavailable. Refresh the page.');
+    pnl=derived.pnl;before=events[0].balance_before;after=events.at(-1).balance_after;
+    message=`${pnl>0?'Win':pnl<0?'Loss':'Breakeven'} · Before first close: ${usd(before)}. ${manualResultMode==='partial'?'Closes settle in date and time order, including other journal trades between them.':'Your net result updates the balance at this date and time.'}`;
+  }catch(error){valid=false;message=error.message||'This close timeline could not be calculated.';const validationInput=manualResultMode==='partial'?$('#partial-close-rows .partial-pnl'):pnlInput;validationInput?.setCustomValidity(message);}}
+  $('#manual-preview').innerHTML=`<div><span>Net result</span><strong class="${tone(pnl)}">${valid?usd(pnl,true):'—'}</strong></div><div><span>${manualResultMode==='partial'?'Balance after last close':'Balance after close'}</span><strong>${valid?usd(after):'—'}</strong></div><span class="manual-preview-icon">${icon(pnl>0?'trending-up':pnl<0?'trending-down':'target')}</span><small class="risk-preview-note">${escapeHTML(message)}</small>`;
 }
 function imageGallery(images){
   if(!images?.length)return '';
@@ -487,14 +505,14 @@ async function uploadTradeImage(tradeId,item){
 function openManualTrade(t) {
   const outcome=t.pnl>0?'Win':t.pnl<0?'Loss':'Breakeven',actual=t.actual_pnl_input!=null;
   const legacyRisk=t.risk_amount==null?'':`${detailRow('Historical risk amount',usd(t.risk_amount))}${knownNumber(t.planned_rr)?detailRow('Historical target reward',usd(t.risk_amount*t.planned_rr)):''}`;
-  showDrawer(`<div class="drawer-title"><h2>${escapeHTML(t.symbol)}</h2><span class="side-badge ${t.side==='short'?'short':''}">${t.side==='short'?'SHORT':'LONG'}</span><span class="badge">${t.source==='demo'?'EXAMPLE':actual?'ACTUAL P&L':'HISTORICAL'}</span></div><p class="drawer-subtitle">${fullDate(t.exit_time)} · ${time(t.exit_time)}</p><div class="drawer-pnl"><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong><p>${actual?'Recorded net profit / loss · after fees':'Historical calculated result'}</p></div><div class="drawer-stats"><div class="drawer-stat"><span>Realized R-multiple</span><strong class="${tone(t.r_multiple)}">${rformat(t.r_multiple)}</strong></div><div class="drawer-stat"><span>Planned R:R</span><strong>${rrformat(t.planned_rr)}</strong></div></div>${detailRow('Trade result',`<span class="${tone(t.pnl)}">${outcome}</span>`)}${detailRow('Balance before',usd(t.balance_before))}${detailRow('TP hits',tradeTPHits(t).length?escapeHTML(tradeTPHits(t).map(tpName).join(' · ')):'Not recorded')}${partialBreakdown(t)}${detailRow('Fib level / target',escapeHTML(t.fib_target||'—'))}${legacyRisk}${detailRow('Trade date',fullDate(t.exit_time))}${detailRow('Time',time(t.exit_time))}${detailRow('Trading session',sessionChip(t.session))}${detailRow('Balance after',usd(t.balance_after))}${imageGallery(t.images)}${t.notes?`<div class="manual-notes"><span>YOUR NOTES</span><p>${escapeHTML(t.notes)}</p></div>`:''}<div class="trade-explanation">${actual?'Your entered net profit or loss updates the balance. TP, Fib, and planned R:R are setup details. R-multiple is unrecorded because no initial risk was supplied.':'This historical entry keeps its original calculation. Editing and saving records its net result as actual profit or loss.'}</div>${state.data.is_owner?`<div class="manual-entry-actions"><button class="button secondary" data-edit-trade="${escapeHTML(t.id)}">${icon('sliders')}Edit trade</button><button class="text-button delete-entry-button" data-show-delete="${escapeHTML(t.id)}">Delete entry</button></div><div class="manual-delete-confirm hidden" id="manual-delete-confirm"><p>Delete this manual entry? Its result will be removed from the account and calendar.</p><div><button class="button danger" data-delete-trade="${escapeHTML(t.id)}">Delete trade</button><button class="button secondary" data-cancel-delete="">Keep entry</button></div></div>`:''}`,'TRADE DETAILS');
+  showDrawer(`<div class="drawer-title"><h2>${escapeHTML(t.symbol)}</h2><span class="side-badge ${t.side==='short'?'short':''}">${t.side==='short'?'SHORT':'LONG'}</span><span class="badge">${t.source==='demo'?'EXAMPLE':actual?'ACTUAL P&L':'HISTORICAL'}</span></div><p class="drawer-subtitle">${fullDate(t.exit_time)} · ${time(t.exit_time)}</p><div class="drawer-pnl"><strong class="${tone(t.pnl)}">${usd(t.pnl,true)}</strong><p>${actual?'Whole-trade net profit / loss · after fees':'Historical calculated result'}</p></div><div class="drawer-stats"><div class="drawer-stat"><span>Realized R-multiple</span><strong class="${tone(t.r_multiple)}">${rformat(t.r_multiple)}</strong></div><div class="drawer-stat"><span>Planned R:R</span><strong>${rrformat(t.planned_rr)}</strong></div></div>${detailRow('Trade result',`<span class="${tone(t.pnl)}">${outcome}</span>`)}${detailRow(t.partial_closes?.length?'Before first close':'Balance before',usd(t.balance_before))}${detailRow('TP hits',tradeTPHits(t).length?escapeHTML(tradeTPHits(t).map(tpName).join(' · ')):'Not recorded')}${partialBreakdown(t)}${detailRow('Fib level / target',escapeHTML(t.fib_target||'—'))}${legacyRisk}${t.partial_closes?.length?`${detailRow('First close',`${fullDate(t.first_close_time||t.entry_time)} · ${time(t.first_close_time||t.entry_time)}`)}${detailRow('Last close',`${fullDate(t.last_close_time||t.exit_time)} · ${time(t.last_close_time||t.exit_time)}`)}`:`${detailRow('Trade date',fullDate(t.exit_time))}${detailRow('Time',time(t.exit_time))}`}${detailRow('Trading session',sessionChip(t.session))}${detailRow(t.partial_closes?.length?'After last close':'Balance after',usd(t.balance_after))}${imageGallery(t.images)}${t.notes?`<div class="manual-notes"><span>YOUR NOTES</span><p>${escapeHTML(t.notes)}</p></div>`:''}<div class="trade-explanation">${actual?'Your entered net profit or loss updates the balance. TP, Fib, and planned R:R are setup details. R-multiple is unrecorded because no initial risk was supplied.':'This historical entry keeps its original calculation. Editing and saving records its net result as actual profit or loss.'}</div>${state.data.is_owner?`<div class="manual-entry-actions"><button class="button secondary" data-edit-trade="${escapeHTML(t.id)}">${icon('sliders')}Edit trade</button><button class="text-button delete-entry-button" data-show-delete="${escapeHTML(t.id)}">Delete entry</button></div><div class="manual-delete-confirm hidden" id="manual-delete-confirm"><p>Delete this manual entry? Its result will be removed from the account and calendar.</p><div><button class="button danger" data-delete-trade="${escapeHTML(t.id)}">Delete trade</button><button class="button secondary" data-cancel-delete="">Keep entry</button></div></div>`:''}`,'TRADE DETAILS');
 }
 async function refreshAfterManual(handle,month){state.handle=handle;state.month=month;state.range='month';state.filter='all';state.search='';state.sessionFilter='all';$('#journal-session').value='all';$('#trade-search').value='';$$('[data-filter]').forEach(button=>button.classList.toggle('active',button.dataset.filter==='all'));await loadState();await loadAccount();if(state.view==='backtest')setView('overview');}
 
 document.addEventListener('click',async event=>{
   if(event.target.closest('[data-reset-journal]')){await openJournalReset();return;}
   const mode=event.target.closest('[data-result-mode]');if(mode){setResultMode(mode.dataset.resultMode);return;}
-  if(event.target.closest('#add-partial-close')){capturePartialDraft();if(partialCloseDraft.length<50){partialCloseDraft.push({tp:'',custom:'',pnl:''});renderPartialCloses();updateManualPreview();$('#partial-close-rows .partial-close-row:last-child .partial-pnl').focus();}return;}
+  if(event.target.closest('#add-partial-close')){capturePartialDraft();if(partialCloseDraft.length<50){partialCloseDraft.push({tp:'',custom:'',pnl:'',date:$('#manual-trade-form').elements.namedItem('date').value,time:$('#manual-trade-form').elements.namedItem('time').value});renderPartialCloses();updateManualPreview();$('#partial-close-rows .partial-close-row:last-child .partial-pnl').focus();}return;}
   const removeClose=event.target.closest('[data-remove-close]');if(removeClose){capturePartialDraft();if(partialCloseDraft.length>1){partialCloseDraft.splice(Number(removeClose.dataset.removeClose),1);renderPartialCloses();updateManualPreview();}return;}
   if(event.target.closest('#reset-manual-form')){const saved=manualEditId?state.data?.trades.find(trade=>trade.id===manualEditId):null;openManualForm(manualDefaultDay,saved||null);toast(saved?'Loaded the saved trade.':'Unsaved form cleared.');return;}
 

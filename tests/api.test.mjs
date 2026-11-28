@@ -586,6 +586,99 @@ test('partial-close migration leaves all prior accounting modes and tag-only all
   assert.equal(after.summary.tp_recorded_count, 3);
 });
 
+test('dated partial edits, year-boundary CSV, clearing, ownership and reset keep one parent without duplicate cash', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100}); await f.profile('bob', {starting_balance: 100});
+  await f.request('/api/trades', {user: 'bob', payload: f.actual({actual_pnl: 1})});
+  const rows = [{tp_hit: 2, pnl: 3, date: '2026-01-01', time: '00:01'}, {tp_hit: 1, pnl: 2, date: '2025-12-31', time: '23:59'}];
+  const made = await f.request('/api/trades', {user: 'alice', payload: f.partial({date: '2026-03-20', time: '12:30', partial_closes: rows})});
+  assert.equal(made.status, 201, JSON.stringify(made.body)); const id = made.body.trade.id;
+  assert.equal(made.body.month, '2026-01');
+  const december = await f.request('/api/profile?handle=alice&month=2025-12', {user: 'alice'});
+  assert.equal(december.body.trades[0].date, '2026-03-20'); assert.equal(december.body.trades[0].pnl, 5);
+  assert.equal(december.body.period_trades[0].pnl, 2); assert.equal(december.body.period_trades[0].lifetime_pnl, 5);
+  assert.deepEqual(december.body.months, ['2025-12', '2026-01']);
+  const csv = await f.request('/api/trades.csv?handle=alice&month=2025-12');
+  const parseRow = line => {
+    const values = []; let value = '', quoted = false;
+    for (let index = 0; index < line.length; index++) {
+      const char = line[index];
+      if (char === '"') { if (quoted && line[index + 1] === '"') { value += '"'; index++; } else quoted = !quoted; }
+      else if (char === ',' && !quoted) { values.push(value); value = ''; } else value += char;
+    }
+    values.push(value); return values;
+  };
+  const [headers, values] = csv.body.trim().split('\r\n').map(parseRow);
+  const exported = Object.fromEntries(headers.map((key, index) => [key, values[index]]));
+  assert.equal(exported.pnl, '2'); assert.equal(exported.period_pnl, '2'); assert.equal(exported.lifetime_pnl, '5');
+  assert.equal(exported.parent_date, '2026-03-20'); assert.deepEqual(JSON.parse(exported.partial_closes), [rows[1]]);
+  assert.equal((await f.request('/api/trades/update', {user: 'bob', payload: {trade_id: id, partial_closes: []}})).status, 404);
+  assert.equal((await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: id, revision: 0, partial_closes: []}})).status, 409);
+  const movedRows = [rows[0], {...rows[1], date: '2026-01-02', time: '08:00'}];
+  const moved = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: id, partial_closes: movedRows}});
+  assert.equal(moved.status, 200); assert.equal(moved.body.profile.balance, 105);
+  const emptyDecember = await f.request('/api/profile?handle=alice&month=2025-12');
+  assert.equal(emptyDecember.body.period_trades.length, 0); assert.equal(emptyDecember.body.summary.net_profit, 0);
+  const anchor = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: id, date: '2026-02-15', notes: 'Retained dated rows'}});
+  assert.deepEqual(anchor.body.trade.partial_closes, movedRows);
+  const january = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(january.body.summary.net_profit, 5); assert.equal(january.body.summary.total_trades, 1);
+  const cleared = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: id, partial_closes: []}});
+  assert.equal(cleared.body.trade.pnl, 5); assert.equal(cleared.body.trade.exit_time, '2026-02-15T12:30:00');
+  const february = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.deepEqual(february.body.equity.map(point => point.value), [100, 105]); assert.equal(february.body.close_events.length, 1);
+  assert.equal((await f.request('/api/journal/reset', {user: 'alice', payload: {confirmation: 'RESET', revision: made.body.profile.revision}})).status, 409);
+  const reset = await f.request('/api/journal/reset', {user: 'alice', payload: {confirmation: 'RESET', revision: cleared.body.profile.revision}});
+  assert.equal(reset.status, 200); assert.equal(reset.body.profile.balance, 100);
+  const after = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.deepEqual(after.body.close_events, []); assert.deepEqual(after.body.period_trades, []); assert.deepEqual(after.body.trades, []);
+  assert.deepEqual(after.body.equity.map(point => point.value), [100]);
+  assert.equal((await f.request('/api/profile?handle=bob&month=2026-01')).body.profile.balance, 101);
+});
+
+test('editing parent fallback components moves only undated partial components and rejects invalid clocks atomically', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  const rows = [{tp_hit: 1, pnl: 1, date: '2026-01-10'}, {tp_hit: 2, pnl: 2, time: '09:00'}];
+  const made = await f.request('/api/trades', {user: 'alice', payload: f.partial({date: '2026-01-15', time: '12:30', partial_closes: rows})});
+  const edited = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: made.body.trade.id, date: '2026-01-20', time: '13:45'}});
+  assert.equal(edited.status, 200); assert.deepEqual(edited.body.trade.partial_closes, rows);
+  const detail = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.deepEqual(detail.body.close_events.map(event => event.exit_time), ['2026-01-10T13:45:00', '2026-01-20T09:00:00']);
+  for (const extra of [{date: null}, {time: null}, {date: '2026-02-30'}, {time: '24:00'}, {time: ''}]) {
+    const invalid = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: made.body.trade.id,
+      partial_closes: [{tp_hit: 1, pnl: 1, ...extra}]}});
+    assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
+  }
+  const unchanged = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(unchanged.body.profile.revision, edited.body.profile.revision); assert.equal(unchanged.body.profile.balance, 103);
+});
+
+test('moving dated partials past a legacy percentage close recalculates its risk from realized cash only', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 1000});
+  const rows = [{tp_hit: 1, pnl: 100, date: '2026-01-10', time: '09:00'}, {tp_hit: 2, pnl: 200, date: '2026-01-13', time: '09:00'}];
+  const parent = await f.request('/api/trades', {user: 'alice', payload: f.partial({date: '2026-02-15', partial_closes: rows})});
+  const legacy = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-11', risk_percent: 1})});
+  assert.equal(legacy.body.trade.risk_amount, 11); assert.equal(legacy.body.trade.pnl, 22); assert.equal(legacy.body.profile.balance, 1322);
+  const moved = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: parent.body.trade.id,
+    partial_closes: [{...rows[0], date: '2026-01-12'}, rows[1]]}});
+  assert.equal(moved.status, 200); assert.equal(moved.body.profile.balance, 1320);
+  const detail = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(detail.body.trades.find(trade => trade.id === legacy.body.trade.id).risk_amount, 10);
+  assert.equal(detail.body.summary.net_profit, 320); assert.equal(detail.body.summary.total_trades, 2);
+  const deleted = await f.request('/api/trades/delete', {user: 'alice', payload: {trade_id: parent.body.trade.id}});
+  assert.equal(deleted.body.profile.balance, 1020);
+});
+
+test('saving and editing dated partials navigates to the last realized close month rather than the parent anchor', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  const rows = [{tp_hit: 1, pnl: 5, date: '2026-11-30', time: '23:00'}, {tp_hit: 2, pnl: 3, date: '2026-12-02', time: '09:00'}];
+  const made = await f.request('/api/trades', {user: 'alice', payload: f.partial({date: '2026-11-28', partial_closes: rows})});
+  assert.equal(made.status, 201); assert.equal(made.body.month, '2026-12');
+  const edited = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: made.body.trade.id,
+    partial_closes: [rows[0], {...rows[1], date: '2027-01-02'}]}});
+  assert.equal(edited.status, 200); assert.equal(edited.body.month, '2027-01');
+  assert.equal(edited.body.trade.date, '2026-11-28'); assert.equal(edited.body.profile.balance, 108);
+});
+
 test('editing/deleting a prior trade recomputes every subsequent cash risk', async t => {
   const f = await fixture(t);
   await f.profile('alice');

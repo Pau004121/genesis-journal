@@ -1,4 +1,4 @@
-import { replayTrades, summarizeTrades, roundMoney, moneyCents, MAX_CASH_RISK, normalizePartialCloses, partialCloseTotal } from './domain.js';
+import { replayTrades, summarizeTrades, roundMoney, moneyCents, MAX_CASH_RISK, normalizePartialCloses, partialCloseTotal, projectTradesForEvents, closeEventDrawdown } from './domain.js';
 import { handleAuth, resolveIdentity } from './auth.js';
 import { isAllowedOrigin } from './origin.js';
 
@@ -378,26 +378,35 @@ async function detail(db, profile, selectedMonth, isOwner) {
     if (!byTrade.has(image.trade_id)) byTrade.set(image.trade_id, []);
     byTrade.get(image.trade_id).push(imageView(image));
   }
-  const selected = trades.filter(trade => trade.exit_time.startsWith(selectedMonth));
-  const previous = trades.filter(trade => trade.exit_time.slice(0, 7) < selectedMonth);
+  const events = replay.close_events;
+  const selectedEvents = events.filter(event => event.exit_time.startsWith(selectedMonth));
+  const selected = projectTradesForEvents(trades, selectedEvents);
+  const previous = events.filter(event => event.exit_time.slice(0, 7) < selectedMonth);
   const opening = previous.at(-1)?.balance_after ?? profile.starting_balance;
-  const daily = new Map();
-  for (const trade of selected) {
-    const key = trade.exit_time.slice(0, 10);
-    const day = daily.get(key) ?? {date: key, pnl: 0, trades: 0, wins: 0, losses: 0, r_multiple: 0, r_trades_count: 0};
-    day.pnl += moneyCents(trade.pnl); day.trades++; day.wins += trade.pnl > 0 ? 1 : 0;
-    day.losses += trade.pnl < 0 ? 1 : 0;
-    if (typeof trade.r_multiple === 'number' && Number.isFinite(trade.r_multiple)) { day.r_multiple += trade.r_multiple; day.r_trades_count++; }
-    daily.set(key, day);
+  const dailyEvents = new Map();
+  for (const event of selectedEvents) {
+    if (!dailyEvents.has(event.date)) dailyEvents.set(event.date, []);
+    dailyEvents.get(event.date).push(event);
   }
+  const daily = [...dailyEvents].map(([date, closes]) => {
+    const parents = projectTradesForEvents(trades, closes);
+    const knownR = parents.filter(trade => typeof trade.r_multiple === 'number' && Number.isFinite(trade.r_multiple));
+    const wins = parents.filter(trade => trade.pnl > 0).length, losses = parents.filter(trade => trade.pnl < 0).length;
+    return {date, pnl: parents.reduce((sum, trade) => sum + moneyCents(trade.pnl), 0) / 100,
+      trades: parents.length, wins, losses, breakeven: parents.length - wins - losses,
+      close_count: closes.reduce((sum, event) => sum + event.close_count, 0),
+      r_multiple: knownR.length ? Math.round(knownR.reduce((sum, trade) => sum + trade.r_multiple, 0) * 10000) / 10000 : null,
+      r_trades_count: knownR.length};
+  });
   const equity = [{date: `${selectedMonth}-01T00:00:00`, value: opening}];
-  for (const trade of selected) equity.push({date: trade.exit_time, value: trade.balance_after});
+  for (const event of selectedEvents) equity.push({date: event.exit_time, value: event.balance_after});
+  const visibleTrade = trade => ({...tradeView(trade, isOwner), images: byTrade.get(trade.id) ?? []});
   return {
-    profile: profileView(profile, replay), summary: summarizeTrades(selected, opening),
-    lifetime_summary: replay.summary, trades: trades.map(trade => ({...tradeView(trade, isOwner), images: byTrade.get(trade.id) ?? []})),
-    daily: [...daily.values()].map(day => ({...day, pnl: day.pnl / 100,
-      r_multiple: day.r_trades_count ? Math.round(day.r_multiple * 10000) / 10000 : null})),
-    equity, months: [...new Set([...trades.map(trade => trade.exit_time.slice(0, 7)), selectedMonth])].sort(),
+    profile: profileView(profile, replay), summary: {...summarizeTrades(selected, opening), ...closeEventDrawdown(selectedEvents, opening)},
+    lifetime_summary: replay.summary, trades: trades.map(visibleTrade), period_trades: selected.map(visibleTrade),
+    // Events deliberately contain only compact accounting fields, never notes or image keys.
+    close_events: events, daily,
+    equity, months: [...new Set([...events.map(event => event.exit_time.slice(0, 7)), selectedMonth])].sort(),
     selected_month: selectedMonth, is_owner: isOwner,
   };
 }
@@ -503,7 +512,7 @@ async function changeTrade(db, userId, payload, operation, bucket) {
       const derived = operation === 'delete' ? replayTrades(profile, rows).trades.find(item => item.id === trade.id)
         : savedReplay.trades.find(item => item.id === trade.id) ?? replay.trades.find(item => item.id === trade.id);
       return json({profile: profileView(saved, savedReplay), trade: tradeView(derived, true),
-        month: trade.date.slice(0, 7), revision: saved.revision}, operation === 'add' ? 201 : 200);
+        month: (derived.last_close_time ?? derived.exit_time ?? trade.date).slice(0, 7), revision: saved.revision}, operation === 'add' ? 201 : 200);
     }
     if (expected !== null) throw new ApiError(409, 'This journal changed. Refresh before saving again.');
   }
@@ -582,8 +591,9 @@ export async function handleApi(request, env) {
         const fields = ['id', 'symbol', 'side', 'entry_time', 'exit_time', 'session', 'risk_percent', 'risk_amount_input', 'risk_amount',
           'planned_rr', 'outcome', 'pnl', 'r_multiple', 'balance_before', 'balance_after', 'entry_price',
           'exit_price', 'stop_loss', 'take_profit', 'quantity', 'actual_pnl_input', 'actual_planned_rr_input',
-          'tp_hit', 'fib_target', 'partial_closes', 'tp_hits', ...(isOwner ? ['notes'] : [])];
-        const trades = result.trades.filter(trade => trade.exit_time.startsWith(selectedMonth));
+          'tp_hit', 'fib_target', 'partial_closes', 'tp_hits', 'period_pnl', 'lifetime_pnl', 'parent_date', 'parent_time',
+          'first_close_time', 'last_close_time', 'close_count', ...(isOwner ? ['notes'] : [])];
+        const trades = result.period_trades;
         const lines = [fields.join(','), ...trades.map(trade => fields.map(field => csvValue(
           ['partial_closes', 'tp_hits'].includes(field) ? JSON.stringify(trade[field]) : trade[field])).join(','))];
         return new Response('\uFEFF' + lines.join('\r\n'), {headers: {
