@@ -6,6 +6,10 @@
   "outputDirectory": "vercel-public",
   "rewrites": [
     {
+      "source": "/",
+      "destination": "https://genesis-trade-journal-pau.icy-lamp-1597.chatgpt.site/index.html"
+    },
+    {
       "source": "/:path*",
       "destination": "https://genesis-trade-journal-pau.icy-lamp-1597.chatgpt.site/:path*"
     }

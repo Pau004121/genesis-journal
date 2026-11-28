@@ -2,7 +2,9 @@
 
 A shared HTML trading journal with a dark green dashboard, monthly calendar, risk-based balances, public profiles, and chart screenshots.
 
-**Public hosting target:** a free `*.vercel.app` address, assigned when the Vercel project is deployed. `vercel.json` is ready to keep the page, API requests, and images on that address while the existing database and image storage remain on the backend. Set the backend's `PUBLIC_ORIGIN` to the assigned HTTPS origin before using sign-in through the new address.
+**Live site:** https://genesis-journal-pau.vercel.app
+
+The app, API requests, and images stay on this address while the existing database and image storage remain on the backend.
 
 ## Use the journal
 
@@ -44,7 +46,7 @@ The browser interface is HTML, CSS, and JavaScript in `public/`. A Cloudflare-co
 
 GitHub hosts the source code. The Vercel deployment uses a fixed external rewrite to the Worker for every app path. This is a reverse proxy, so the browser keeps its Vercel address; there is no iframe or app redirect. No Vercel Function or second database is needed. `docs/index.html` is an optional GitHub Pages entry and is not the app backend.
 
-After assigning the production Vercel URL, set the backend's `PUBLIC_ORIGIN` environment variable to that exact HTTPS origin, with no path or trailing slash. The server then accepts same-origin browser writes from that front door. Preview URLs are not implicitly trusted. Keep the backend deployment public so the reverse proxy can reach its password-based API.
+The backend's `PUBLIC_ORIGIN` is configured as `https://genesis-journal-pau.vercel.app`. A deployment at another address must configure its own exact HTTPS origin, with no path or trailing slash. Preview URLs are not implicitly trusted. Keep the backend deployment public so the reverse proxy can reach its password-based API.
 
 `vercel-public/` is intentionally empty: Vercel checks static files before external rewrites, so deploying the source `public/` directory would bypass the backend's bundled interface. The Vercel deployment skips dependency installation and builds; its routing configuration is all it needs. See [Vercel's external rewrite documentation](https://vercel.com/docs/routing/rewrites).
 

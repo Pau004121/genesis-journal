@@ -20,7 +20,7 @@ Append-only migration `0003_password_auth.sql` adds `auth_credentials`, `auth_se
 
 ## Vercel front door
 
-`vercel.json` externally rewrites every app path to one fixed HTTPS Worker origin. The browser's URL remains on Vercel; requests are neither framed nor redirected to the backend. HTML, JavaScript, API endpoints, CSV responses, and gated images share this route. There is no Node or Edge proxy Function and no application data is persisted by the routing layer. The existing D1/R2 bindings remain the sole journal and image stores.
+`vercel.json` externally rewrites every app path to one fixed HTTPS Worker origin. An explicit root rule serves the upstream `/index.html`; the remaining paths use the catch-all rule. The browser's URL remains on Vercel; requests are neither framed nor redirected to the backend. HTML, JavaScript, API endpoints, CSV responses, and gated images share this route. There is no Node or Edge proxy Function and no application data is persisted by the routing layer. The existing D1/R2 bindings remain the sole journal and image stores.
 
 Dependency installation and the build command are disabled for Vercel. Its output directory is the intentionally empty `vercel-public/`, because static files take precedence over rewrites. The backend's own build and deployment continue separately. The destination is fixed in configuration, not accepted from a query parameter or user header. External rewrite caching is disabled and responses use `Cache-Control: no-store`.
 
