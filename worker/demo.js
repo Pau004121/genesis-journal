@@ -1,4 +1,5 @@
-import { replayTrades, summarizeTrades, roundMoney } from './domain.js';
+import { replayTrades, summarizeTrades, roundMoney, projectTradesForEvents, closeEventDrawdown } from './domain.js';
+import { buildAnalytics } from './analytics.js';
 
 // This public sample is generated from a fixed seed. It contains no user data.
 function randomGenerator(seed) {
@@ -51,28 +52,48 @@ const LEDGER = replayTrades(PROFILE, sampleInputs());
 
 export function getDemoDetail(month = '2026-11') {
   if (typeof month !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error('Choose a valid month in YYYY-MM format.');
-  const selected = LEDGER.trades.filter(trade => trade.date.startsWith(month));
-  const previous = LEDGER.trades.filter(trade => trade.date.slice(0, 7) < month);
-  const opening = roundMoney(PROFILE.starting_balance + previous.reduce((sum, trade) => sum + trade.pnl, 0));
+  const events = LEDGER.close_events;
+  const selectedEvents = events.filter(event => event.exit_time.startsWith(month));
+  const selected = projectTradesForEvents(LEDGER.trades, selectedEvents);
+  const previous = events.filter(event => event.exit_time.slice(0, 7) < month);
+  const opening = previous.at(-1)?.performance_after ?? PROFILE.starting_balance;
   const equity = [{ date: `${month}-01T00:00:00`, value: opening }];
   const days = new Map();
   let running = opening;
   for (const trade of selected) {
     running = roundMoney(running + trade.pnl);
     equity.push({ date: trade.exit_time, value: running });
-    const day = days.get(trade.date) || { date: trade.date, pnl: 0, trades: 0, wins: 0, losses: 0, r_multiple: 0 };
+    const day = days.get(trade.date) || { date: trade.date, pnl: 0, trades: 0, closed_trades: 0,
+      wins: 0, losses: 0, breakeven: 0, close_count: 0, r_multiple: 0, r_trades_count: 0 };
     day.pnl = roundMoney(day.pnl + trade.pnl);
     day.trades++;
+    day.closed_trades++;
     day.wins += Number(trade.pnl > 0);
     day.losses += Number(trade.pnl < 0);
+    day.breakeven += Number(trade.pnl === 0);
+    day.close_count += trade.close_count;
     day.r_multiple = Math.round((day.r_multiple + trade.r_multiple) * 10000) / 10000;
+    day.r_trades_count += Number(typeof trade.r_multiple === 'number');
     days.set(trade.date, day);
   }
-  return {
-    profile: { ...PROFILE, balance: LEDGER.final_balance, equity: LEDGER.final_balance, trade_count: LEDGER.trades.length },
-    summary: summarizeTrades(selected, opening), lifetime_summary: { ...LEDGER.summary },
-    trades: LEDGER.trades.map(trade => ({ ...trade })), daily: [...days.values()], equity,
+  const visibleTrade = trade => {
+    const { risk_outcome, ...result } = trade;
+    return { ...result, images: [] };
+  };
+  const funding = { ...LEDGER.cash_flow_summary };
+  return structuredClone({
+    profile: { ...PROFILE, balance: LEDGER.final_balance, equity: LEDGER.final_balance,
+      performance_balance: LEDGER.summary.performance_balance,
+      trade_count: LEDGER.trades.length, closed_trade_count: LEDGER.summary.total_trades, open_trade_count: 0,
+      deposits: 0, withdrawals: 0, net_funding: 0, cash_flow_count: 0 },
+    summary: { ...summarizeTrades(selected, opening), ...closeEventDrawdown(selectedEvents, opening),
+      ...funding, cash_flow_count: 0, performance_balance: running }, lifetime_summary: { ...LEDGER.summary },
+    trades: LEDGER.trades.map(visibleTrade), period_trades: selected.map(visibleTrade),
+    open_trades: [], cash_flows: [], cash_flow_summary: funding, period_cash_flow_summary: { ...funding },
+    close_events: events.map(event => ({ ...event })), cash_events: events.map(event => ({ ...event })),
+    analytics: buildAnalytics(selected, opening, selectedEvents),
+    daily: [...days.values()], equity, performance_equity: equity.map(point => ({ ...point })),
     months: [...new Set([...LEDGER.trades.map(trade => trade.date.slice(0, 7)), month])].sort(),
     selected_month: month, config: {}, is_owner: false,
-  };
+  });
 }
