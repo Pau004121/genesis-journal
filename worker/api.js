@@ -1,4 +1,5 @@
 import { replayTrades, summarizeTrades, roundMoney, moneyCents } from './domain.js';
+import { handleAuth, resolveIdentity } from './auth.js';
 
 const MAX_BODY = 1024 * 1024;
 const MAX_TRADES = 5000;
@@ -16,11 +17,6 @@ function json(value, status = 200) {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
   }});
-}
-
-function identity(request) {
-  const id = request.headers.get('oai-authenticated-user-id');
-  return id && id.trim() ? id.trim() : null;
 }
 
 function number(value, name, minimum, maximum) {
@@ -457,15 +453,18 @@ export async function handleApi(request, env) {
   const url = new URL(request.url);
   if (!url.pathname.startsWith('/api/')) return null;
   try {
+    const authResponse = await handleAuth(request, env);
+    if (authResponse) return authResponse;
     if (!env.DB) throw new ApiError(503, 'The saved journal database is not configured');
     const db = env.DB;
-    const userId = identity(request);
+    const currentIdentity = await resolveIdentity(request, env);
+    const userId = currentIdentity?.id ?? null;
     if (request.method === 'GET') {
       const imagePath = /^\/api\/images\/([A-Za-z0-9-]{1,100})$/.exec(url.pathname);
       if (imagePath) return await readImage(db, env.BUCKET, userId, imagePath[1]);
       if (url.pathname === '/api/session') {
         const profile = userId ? await owned(db, userId) : null;
-        return json({user: userId ? {signed_in: true} : null,
+        return json({user: currentIdentity?.user ?? null,
           profile: profile ? profileView(profile, replayTrades(profile, await rawTrades(db, profile.id))) : null});
       }
       if (url.pathname === '/api/profiles') {
@@ -500,7 +499,7 @@ export async function handleApi(request, env) {
     if (!['/api/profile', '/api/trades', '/api/trades/update', '/api/trades/delete', '/api/images', '/api/images/delete'].includes(url.pathname)) {
       throw new ApiError(404, 'API endpoint not found');
     }
-    if (!userId) throw new ApiError(401, 'Sign in with ChatGPT to save your journal');
+    if (!userId) throw new ApiError(401, 'Sign in to save your journal');
     if (url.pathname === '/api/images') return await uploadImage(request, db, env.BUCKET, userId);
     const payload = await readBody(request);
     if (url.pathname === '/api/images/delete') return await deleteImage(db, env.BUCKET, userId, payload);

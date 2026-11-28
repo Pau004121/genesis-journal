@@ -6,13 +6,23 @@ A shared HTML trading journal with a dark green dashboard, monthly calendar, ris
 
 ## Use the journal
 
-1. Open the live site and choose **Sign in to save**. Authentication uses ChatGPT sign-in through the hosting platform.
+1. Open the live site and create an account with a username and a 15–128 character password. Email and ChatGPT are not required. Save the recovery code shown after account creation; it is displayed only once.
 2. Create a profile, choose a starting balance, and set a default risk percentage. Choose whether your profile should be public.
 3. Add a trade with its date, time, trading session, instrument, direction, risk percentage, planned risk/reward, and win/loss/breakeven result.
 4. Optionally attach up to four PNG, JPEG, or WebP screenshots, up to 5 MB each. Images are private unless you select **Show new images on my public profile**. Notes always remain private.
 5. Explore your calendar, R-multiples, win rate, profit factor, drawdown, and detailed trade ledger. Community profiles are read-only to everyone except their owner.
 
 Trades and images are saved to a hosted database and private object storage. They are available on another device after signing in. Browser storage holds only display preferences. Existing local Python data is not published or imported automatically.
+
+## Sign-in and account recovery
+
+Use the same username and password on another device. The browser's sign-in session expires after seven days. Sign out on shared computers.
+
+If you forget your password, recover the account with your username, saved recovery code, and a new password. Recovery replaces the old code and ends all password sign-in sessions. Save the replacement code, then sign in again. There is no email reset or recovery without a valid code for a username-only account.
+
+ChatGPT sign-in remains optional. If you already have a journal through ChatGPT, first sign in with that same ChatGPT account, then add username/password credentials to keep the existing profile, trades, and images. Creating a separate account while signed out creates a separate journal.
+
+Account security lets you change your password or generate a replacement recovery code after confirming your current password. Changing a password signs out other password sessions; replacing the recovery code immediately disables the previous code. Your login username and public profile handle are separate.
 
 ## Date, time, and trading sessions
 
@@ -52,12 +62,13 @@ pnpm build
 pnpm validate
 ```
 
-Production identity comes exclusively from the hosting platform. Do not expose this Worker through a deployment that accepts untrusted `oai-authenticated-user-id` headers. Every profile, trade, and private image mutation is scoped to the authenticated owner on the server. The API rejects stale revisions, cross-origin writes, invalid uploads, and changes to other users' records.
+Production identity comes from a verified server-side password session, or the hosting platform's optional ChatGPT identity. Do not expose the secondary ChatGPT path through a deployment that accepts untrusted `oai-authenticated-user-id` headers. Every profile, trade, and private image mutation is scoped to the authenticated owner on the server. The API rejects stale revisions, cross-origin writes, invalid uploads, and changes to other users' records.
 
 ## Files
 
 - `public/index.html`, `styles.css`, `app.js`: the interface.
 - `worker/api.js`: profiles, owner-only mutations, and gated image storage.
+- `worker/auth.js`: password hashing, session cookies, rate limits, and one-use recovery.
 - `worker/domain.js`: decimal accounting, chronological replay, and statistics.
 - `worker/backtest.js`: research strategies, sample prices, and CSV parsing.
 - `drizzle/`: schema-only database migrations.

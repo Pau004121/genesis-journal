@@ -76,7 +76,7 @@ test('profiles use Sites identity, expose no user IDs/email, and require sign-in
   assert.equal(emailOnly.body.user, null);
   await f.profile('alice', {display_name: 'Alice', bio: 'A demo journal'});
   const session = await f.request('/api/session', {user: 'alice', headers: {'oai-authenticated-user-email': 'secret@example.test'}});
-  assert.deepEqual(session.body.user, {signed_in: true});
+  assert.deepEqual(session.body.user, {signed_in: true, auth_method: 'chatgpt', has_password: false});
   assert.equal(session.body.profile.handle, 'alice');
   assert.equal('owner_id' in session.body.profile, false);
   assert.equal(JSON.stringify(session.body).includes('secret@example.test'), false);
@@ -345,6 +345,10 @@ test('session migration preserves existing trades and defaults legacy and omitte
   const DB = new D1Database(':memory:');
   t.after(() => DB.close());
   for (const migration of migrations.slice(0, 2)) await DB.exec(migration);
+  // Current identity resolution requires its independent auth schema while
+  // this test intentionally delays the trade-session column migration.
+  const authIndex = migrationFiles.findIndex(name => name === '0003_password_auth.sql');
+  if (authIndex >= 0) await DB.exec(migrations[authIndex]);
   const stamp = '2026-01-01T00:00:00Z';
   await DB.prepare(`INSERT INTO profiles (id,owner_id,handle,display_name,starting_balance,risk_percent,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?)`).bind('legacy-profile', 'alice', 'alice', 'Alice', 10000, 1, stamp, stamp).run();
@@ -352,7 +356,7 @@ test('session migration preserves existing trades and defaults legacy and omitte
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`).bind('legacy-trade', 'legacy-profile', '2026-01-10', '12:00', 'EURUSD', 'long', 2, 1, 'win', stamp, stamp).run();
   const getDetail = () => handleApi(new Request(`${ORIGIN}/api/profile?handle=alice&month=2026-01`, {headers: {'oai-authenticated-user-id': 'alice'}}), {DB});
   const before = await (await getDetail()).json();
-  for (const migration of migrations.slice(2)) await DB.exec(migration);
+  for (let index = 2; index < migrations.length; index++) if (index !== authIndex) await DB.exec(migrations[index]);
   const after = await (await getDetail()).json();
   assert.equal(after.trades[0].session, 'unspecified');
   assert.deepEqual(after.summary, before.summary);
