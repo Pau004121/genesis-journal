@@ -14,12 +14,13 @@ const PROFILE = Object.freeze({
   id: 'demo', handle: 'demo', display_name: 'Growth portfolio', name: 'Growth portfolio',
   starting_balance: 25000, initial_balance: 25000, risk_percent: 0.4,
   currency: 'USD', is_public: true, source: 'demo', type: 'demo',
-  created_at: '2026-01-01T00:00:00', symbol: 'Multi-asset', strategy: 'Illustrative journal',
+  created_at: '2026-01-01T00:00:00', symbol: 'XAUUSD', strategy: 'Illustrative journal',
 });
 
 function sampleInputs() {
   const random = randomGenerator(24891);
-  const symbols = ['EURUSD', 'EURUSD', 'GBPUSD', 'XAUUSD'];
+  // Keep the four seeded choices so this label change never changes money.
+  const symbols = ['XAUUSD', 'XAUUSD', 'XAUUSD', 'XAUUSD'];
   const rewards = [1.5, 2, 2, 2.5, 3];
   const trades = [];
   let sequence = 1;

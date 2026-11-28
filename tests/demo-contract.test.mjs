@@ -4,12 +4,13 @@ import {createHash} from 'node:crypto';
 import {getDemoDetail} from '../worker/demo.js';
 
 const total = values => Math.round(values.reduce((sum, value) => sum + value, 0) * 100) / 100;
-const financialFields = ['id','date','time','symbol','side','session','planned_rr','risk_percent','pnl','r_multiple','outcome','balance_before','balance_after','exit_time'];
+const financialFields = ['id','date','time','side','session','planned_rr','risk_percent','pnl','r_multiple','outcome','balance_before','balance_after','exit_time'];
 const fingerprint = detail => createHash('sha256').update(JSON.stringify(detail.trades.map(row => financialFields.map(field => row[field])))).digest('hex');
 
 test('demo contract upgrade preserves every seeded financial row and fixed public totals', () => {
   const detail = getDemoDetail('2026-11');
-  assert.equal(fingerprint(detail), '4f48b1a9f4f9cbd54ed90cf47b4a223f9bdf76f16fbaac4853ac55012421f9f8');
+  assert.equal(fingerprint(detail), '4a18fcb8c2c32df99679c433fc1dce7e9c3be66c1f13286f0bd23b14ea6cb6e1');
+  assert.ok(detail.trades.every(trade => trade.symbol === 'XAUUSD'));
   assert.equal(detail.trades.length, 332); assert.equal(detail.profile.balance, 54877.48);
   assert.equal(detail.lifetime_summary.net_profit, 29877.48); assert.equal(detail.lifetime_summary.max_drawdown, 1065.68);
   assert.equal(detail.summary.total_trades, 26); assert.equal(detail.summary.net_profit, 1808.18);

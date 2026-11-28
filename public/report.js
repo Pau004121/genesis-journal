@@ -1,4 +1,5 @@
 import {moneyCents} from '../worker/domain.js';
+import {simpleResultSummary} from './simple-trade.js';
 
 const GREEN=[0,116,82],INK=[23,42,35],MUTED=[100,117,109],LIGHT=[239,246,242],RED=[185,56,63];
 const LIMIT_IMAGES=12,MAX_IMAGE_BYTES=5*1024*1024,MAX_PIXELS=10000000;
@@ -6,8 +7,6 @@ const known=value=>typeof value==='number'&&Number.isFinite(value);
 const safe=value=>String(value??'').normalize('NFKD').replace(/\p{M}/gu,'').replace(/[\u2010-\u2015\u2212]/g,'-').replace(/[\u2018\u2019]/g,"'").replace(/[\u201c\u201d]/g,'"').replace(/[^\x20-\x7e\n]/g,'?');
 const cash=value=>known(value)?`${value<0?'-':''}$${Math.abs(value).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}`:'N/A';
 const signed=value=>known(value)?`${value>0?'+':''}${cash(value)}`:'N/A';
-const rr=value=>known(value)&&value>0?`1:${value.toFixed(2)}`:'N/A';
-const rValue=value=>known(value)?`${value>0?'+':''}${value.toFixed(2)}R`:'N/A';
 const centsSum=rows=>Number(rows.reduce((sum,row)=>sum+BigInt(moneyCents(known(row.pnl)?row.pnl:0)),0n))/100;
 
 function imageDimensions(bytes,type){
@@ -55,7 +54,7 @@ export async function createMonthlyReport(detail,month,{includeScreenshots=false
   const all=detail.period_trades??(detail.trades||[]).filter(trade=>String(trade.exit_time||'').startsWith(month));
   const trades=all.filter(trade=>(ids===null||ids.has(String(trade.id)))&&String(trade.exit_time||`${trade.date}T`).startsWith(month));
   if(trades.length>5000)throw new Error('This report supports up to 5,000 selected monthly trades.');
-  const profile=detail.profile||detail.account||{},summary=detail.summary||{},daily=(detail.daily||[]).filter(day=>String(day.date).startsWith(month));
+  const profile=detail.profile||detail.account||{},summary={...(detail.summary||{}),...simpleResultSummary(all)},daily=(detail.daily||[]).filter(day=>String(day.date).startsWith(month));
   const title=new Intl.DateTimeFormat('en-US',{month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(month+'-01T12:00:00Z'));
   const account=profile.display_name||profile.name||profile.handle||'Trading journal',accountType=profile.account_type||'demo';
   const doc=new Pdf({unit:'mm',format:'a4',compress:false,putOnlyUsedFonts:true});
@@ -70,23 +69,23 @@ export async function createMonthlyReport(detail,month,{includeScreenshots=false
   function heading(label){ensure(13);text(label,M,y,11,'bold',GREEN);y+=8;}
   function rule(){doc.setDrawColor(220,230,224);doc.setLineWidth(.2);doc.line(M,y,RIGHT,y);y+=4;}
   function tableHead(labels,widths){ensure(11);doc.setFillColor(...LIGHT);doc.rect(M,y-5,178,9,'F');let x=M;labels.forEach((label,i)=>{text(label,x+2,y,7,'bold',MUTED);x+=widths[i];});y+=9;}
-  function row(cells,widths,{bold=false,pnl=null,onPageBreak}={}){
+  function row(cells,widths,{bold=false,pnl=null,pnlColumn=1,onPageBreak}={}){
     doc.setFont('helvetica',bold?'bold':'normal');doc.setFontSize(8);const wrapped=cells.map((cell,i)=>doc.splitTextToSize(safe(cell),widths[i]-4));
     const h=Math.max(...wrapped.map(lines=>lines.length))*3.8+4;if(y+h>BOTTOM){newPage();onPageBreak?.();}let x=M;
-    wrapped.forEach((lines,i)=>{const color=pnl!==null&&i===1?(pnl<0?RED:GREEN):INK;text(lines,x+2,y,8,bold?'bold':'normal',color);x+=widths[i];});y+=h;doc.setDrawColor(232,238,234);doc.line(M,y-4,RIGHT,y-4);
+    wrapped.forEach((lines,i)=>{const color=pnl!==null&&i===pnlColumn?(pnl<0?RED:GREEN):INK;text(lines,x+2,y,8,bold?'bold':'normal',color);x+=widths[i];});y+=h;doc.setDrawColor(232,238,234);doc.line(M,y-4,RIGHT,y-4);
   }
   header(true);
   doc.setFont('helvetica','bold');doc.setFontSize(12);const accountLines=doc.splitTextToSize(safe(account),178);text(accountLines,M,y,12,'bold');y+=accountLines.length*5.2;
   text(`Account: ${profile.handle?'@'+profile.handle+' | ':''}${accountType} | USD | ${detail.is_owner?'Owner export':'Public journal export'}`,M,y,8,'normal',MUTED);y+=9;
-  const cards=[['REALIZED NET P&L',signed(summary.net_profit)],['CLOSED TRADES',String(summary.total_trades??0)],['CLOSED WIN RATE',known(summary.win_rate)?summary.win_rate.toFixed(1)+'%':'N/A'],
-    ['PROFIT FACTOR',known(summary.profit_factor)?summary.profit_factor.toFixed(2):'N/A'],['TRADING DRAWDOWN',cash(summary.max_drawdown)],['AVERAGE REALIZED R',rValue(summary.avg_r)]];
+  const cards=[['PROFIT / LOSS',signed(summary.net_profit)],['CLOSING BALANCE',cash(summary.final_balance)],['WIN RATE',known(summary.win_rate)?summary.win_rate.toFixed(1)+'%':'N/A'],
+    ['WINS / LOSSES',`${summary.wins??0} / ${summary.losses??0}`],['PROFIT FACTOR',known(summary.profit_factor)?summary.profit_factor.toFixed(2):'N/A'],['DRAWDOWN',cash(summary.max_drawdown)]];
   const cardTop=y;
   cards.forEach(([label,value],i)=>{const x=M+(i%3)*61,at=cardTop+Math.floor(i/3)*23;doc.setFillColor(...LIGHT);doc.roundedRect(x,at,56,19,2,2,'F');text(label,x+3,at+6,6.8,'bold',MUTED);text(value,x+3,at+14,12,'bold',i===0&&known(summary.net_profit)&&summary.net_profit<0?RED:GREEN);});
   y=cardTop+51;
-  const funding=detail.period_cash_flow_summary||{},knownR=summary.r_trades_count??0;
-  paragraph(`R coverage: ${knownR} closed trades. Actual P&L without recorded initial risk remains N/A. Planned R:R never implies realized R.`);
-  paragraph(`Period funding: deposits ${cash(funding.deposits??summary.deposits??0)}; withdrawals ${cash(funding.withdrawals??summary.withdrawals??0)}. Period closing account cash: ${cash(summary.final_balance)}. Funding is separate from trading P&L and drawdown.`);
-  heading('Trading performance equity');
+  const funding=detail.period_cash_flow_summary||{};
+  paragraph(`${summary.total_trades??0} recorded results; ${summary.breakeven??0} break-even. Results use the profit or loss recorded for this month.`);
+  paragraph(`Period funding: deposits ${cash(funding.deposits??summary.deposits??0)}; withdrawals ${cash(funding.withdrawals??summary.withdrawals??0)}. Funding changes the balance separately from trading profit/loss.`);
+  heading('Profit / loss chart');
   const points=(detail.performance_equity||detail.equity||[]).filter(point=>known(point.value));
   const chartY=y,chartH=43,chartX=M+17,chartW=161;
   doc.setDrawColor(214,226,218);doc.setLineWidth(.2);
@@ -101,7 +100,7 @@ export async function createMonthlyReport(detail,month,{includeScreenshots=false
     text(points[0].date.slice(0,10),chartX,chartY+chartH+5,6.5,'normal',MUTED);text(points.at(-1).date.slice(0,10),RIGHT,chartY+chartH+5,6.5,'normal',MUTED,{align:'right'});
   }else{text('No realized performance recorded this month.',M,chartY+18,9,'normal',MUTED);}
   y=chartY+chartH+13;paragraph('Trading-performance equity excludes deposits and withdrawals. This report does not calculate time-weighted or money-weighted investment returns.');
-  heading('Monthly close calendar');
+  heading('Monthly calendar');
   const first=new Date(month+'-01T12:00:00Z'),dayCount=new Date(Date.UTC(first.getUTCFullYear(),first.getUTCMonth()+1,0)).getUTCDate(),offset=(first.getUTCDay()+6)%7,weeks=Math.ceil((offset+dayCount)/7),cellW=178/7,cellH=10;
   ensure(weeks*cellH+9);['MON','TUE','WED','THU','FRI','SAT','SUN'].forEach((label,i)=>text(label,M+i*cellW+2,y,6.5,'bold',MUTED));y+=4;
   const byDay=new Map(daily.map(day=>[day.date,day]));
@@ -111,32 +110,33 @@ export async function createMonthlyReport(detail,month,{includeScreenshots=false
     if(activity)text(signed(pnl),x+1.5,at+7.3,6.5,'bold',pnl<0?RED:GREEN);
   }
   y+=weeks*cellH+5;
-  newPage();heading('Daily realized closes');
-  paragraph('Daily P&L follows actual close dates. A parent closing on several days appears once on each active day. Closed win/loss statistics exclude unfinished positions.');
-  const dayWidths=[37,37,28,28,48],dayLabels=['CLOSE DATE','NET P&L','PARENTS','CLOSED','W / L / BE'];tableHead(dayLabels,dayWidths);
-  if(!daily.length)paragraph('No closes recorded in this month.');
-  for(const day of daily){if(y+12>BOTTOM){newPage();heading('Daily realized closes - continued');tableHead(dayLabels,dayWidths);}
-    row([day.date,signed(day.pnl),String(day.trades??0),String(day.closed_trades??day.trades??0),`${day.wins??0} / ${day.losses??0} / ${day.breakeven??0}`],dayWidths,{pnl:day.pnl,onPageBreak:()=>{heading('Daily realized closes - continued');tableHead(dayLabels,dayWidths);}});}
-  y+=3;rule();heading('Selected-month trade ledger');
-  paragraph(`${trades.length} parent trades in this ledger; net selected portion ${signed(centsSum(trades))}. ${ids===null?'All recorded monthly parents are included.':'The ledger follows your selected trade IDs.'} Month totals and calendar above always describe the full month.`);
-  const widths=[31,29,20,28,17,20,33],labels=['LAST CLOSE','INSTRUMENT','STATUS','MONTH NET','R','PLAN R:R','TP HITS'];
+  newPage();heading('Daily profit / loss');
+  paragraph('Amounts appear on the dates they were recorded. A trade with results on several dates contributes only that day’s portion.');
+  const dayWidths=[59,70,49],dayLabels=['DATE','PROFIT / LOSS','TRADES'];tableHead(dayLabels,dayWidths);
+  if(!daily.length)paragraph('No profit or loss recorded in this month.');
+  for(const day of daily){if(y+12>BOTTOM){newPage();heading('Daily profit / loss - continued');tableHead(dayLabels,dayWidths);}
+    row([day.date,signed(day.pnl),String(day.trades??0)],dayWidths,{pnl:day.pnl,onPageBreak:()=>{heading('Daily profit / loss - continued');tableHead(dayLabels,dayWidths);}});}
+  y+=3;rule();heading('Trades');
+  paragraph(`${trades.length} trades in this ledger; profit/loss ${signed(centsSum(trades))}. ${ids===null?'All recorded trades for this month are included.':'Only your selected trades are listed.'} The summary and calendar cover the full month.`);
+  const showInstrument=trades.some(trade=>trade.symbol&&trade.symbol!=='XAUUSD');
+  const widths=showInstrument?[40,39,51,48]:[50,70,58],labels=showInstrument?['DATE','INSTRUMENT','PROFIT / LOSS','RESULT']:['DATE','PROFIT / LOSS','RESULT'];
   tableHead(labels,widths);
-  if(!trades.length)paragraph('No selected-month trades to list.');
+  if(!trades.length)paragraph('No trades to list for this month.');
   for(const trade of trades){
-    const hits=Array.isArray(trade.tp_hits)?trade.tp_hits:trade.tp_hit==null?[]:[trade.tp_hit],tp=hits.length?hits.map(hit=>hit===0?'No TP':'TP'+hit).join(', '):'N/A';
     const total=known(trade.lifetime_pnl)&&known(trade.pnl)&&moneyCents(trade.lifetime_pnl)!==moneyCents(trade.pnl)?'\nFull '+signed(trade.lifetime_pnl):'';
-    if(y+23>BOTTOM){newPage();heading('Trade ledger - continued');tableHead(labels,widths);}
-    row([String(trade.exit_time||trade.date||'').slice(0,10)+'\n'+String(trade.exit_time||'').slice(11,16),String(trade.symbol||'')+'\n'+String(trade.side||''),trade.status||'closed',signed(trade.pnl)+total,rValue(trade.r_multiple),rr(trade.planned_rr),tp],widths,{onPageBreak:()=>{heading('Trade ledger - continued');tableHead(labels,widths);}});
+    const result=!known(trade.pnl)?'Not recorded':trade.pnl>0?'Win':trade.pnl<0?'Loss':'Break-even';
+    if(y+17>BOTTOM){newPage();heading('Trades - continued');tableHead(labels,widths);}
+    row([String(trade.exit_time||trade.date||'').slice(0,10),...(showInstrument?[String(trade.symbol||'')]:[]),signed(trade.pnl)+total,result],widths,{pnl:trade.pnl,pnlColumn:showInstrument?2:1,onPageBreak:()=>{heading('Trades - continued');tableHead(labels,widths);}});
   }
-  paragraph('R and initial risk are not inferred from a profit amount. A multi-month parent may have different monthly portions and one lifetime total. This PDF is a report, not an import payload.');
+  paragraph('For a trade recorded across several months, this ledger shows this month’s amount and its full total separately.');
 
   if(includeScreenshots){
     const images=trades.flatMap(trade=>(trade.images||[]).map(image=>({trade,image}))),selected=images.slice(0,LIMIT_IMAGES);
     if(images.length>LIMIT_IMAGES)warn(`Only the first ${LIMIT_IMAGES} selected screenshots were included.`);
     for(const {trade,image}of selected){
       newPage();heading('Selected trade screenshot');
-      paragraph(`${trade.symbol||''} ${trade.side||''} | close ${String(trade.exit_time||'').replace('T',' ')} | month portion ${signed(trade.pnl)}`);
-      const caption=image.caption||image.name||'Chart screenshot';paragraph(`${image.stage||'other'}: ${caption}`,178,9,INK);
+      paragraph(`${showInstrument?(trade.symbol||'')+' | ':''}${String(trade.exit_time||trade.date||'').slice(0,10)} | Profit / loss ${signed(trade.pnl)}`);
+      const caption=image.caption||image.name||'Chart screenshot';paragraph(caption,178,9,INK);
       try{
         const asset=await readImage(image,fetcher),scale=Math.min(178/asset.width,180/asset.height),width=asset.width*scale,height=asset.height*scale,x=M+(178-width)/2,top=y;
         doc.addImage(asset.bytes,asset.type==='image/png'?'PNG':asset.type==='image/jpeg'?'JPEG':'WEBP',x,top,width,height,undefined,'FAST');

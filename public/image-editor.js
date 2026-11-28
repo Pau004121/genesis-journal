@@ -37,7 +37,9 @@ export function createImageEditor({save,onSaved=async()=>{}}) {
     }
     if(!points.length){const empty=document.createElement('li');empty.className='chart-annotation-empty';empty.textContent='No markers recorded.';list.append(empty);}
     if(hasPreview&&!context.readOnly){const preview=document.createElement('span');preview.className='chart-marker preview';preview.textContent='+';preview.style.left=field('point_x').value+'%';preview.style.top=field('point_y').value+'%';markers.append(preview);}
-    $('[data-chart-count]').textContent=`Markers · ${points.length} / 20`;$('[data-chart-add]').disabled=busy||(points.length>=20&&editing<0);
+    $('[data-chart-count]').textContent=context.readOnly?`Image notes · ${points.length}`:`Markers · ${points.length} / 20`;
+    $('[data-chart-count]').hidden=context.readOnly&&!points.length;list.hidden=context.readOnly&&!points.length;
+    $('[data-chart-add]').disabled=busy||(points.length>=20&&editing<0);
     $('[data-chart-save]').disabled=busy;$('[data-chart-save]').textContent=busy?'Saving…':'Save screenshot';$('[data-chart-fields]').disabled=busy;
     $('[data-chart-owner]').querySelectorAll('input,button').forEach(el=>el.disabled=busy||(el.hasAttribute('data-chart-add')&&points.length>=20&&editing<0));
   }
@@ -72,9 +74,13 @@ export function createImageEditor({save,onSaved=async()=>{}}) {
       if(!image?.id||!/^\/api\/images\/[A-Za-z0-9-]{1,100}$/.test(image.url||''))throw new Error('This screenshot is not available.');
       context={image:COPY(image),profileId,revision,readOnly:!!readOnly};points=COPY(image.annotations||[]);busy=false;resetPoint();error();$('[data-chart-status]').textContent='';
       field('stage').value=Object.hasOwn(STAGES,image.stage)?image.stage:'other';field('caption').value=image.caption||'';baseline=snapshot();
-      $('[data-chart-title]').textContent=readOnly?'Chart screenshot':'Edit screenshot';$('[data-chart-name]').textContent=image.name||'Trade chart';$('[data-chart-summary]').textContent=STAGES[image.stage||'other']+(image.caption?' · '+image.caption:'');
+      $('[data-chart-title]').textContent=readOnly?'Screenshot':'Edit screenshot';$('[data-chart-name]').textContent=image.name||'Trade chart';
+      $('[data-chart-summary]').textContent=readOnly?(image.caption||''):STAGES[image.stage||'other']+(image.caption?' · '+image.caption:'');
+      $('[data-chart-summary]').hidden=readOnly&&!image.caption;
       $('[data-chart-fields]').hidden=readOnly;$('[data-chart-owner]').hidden=readOnly;$('[data-chart-save]').hidden=readOnly;$('.chart-canvas').classList.toggle('editable',!readOnly);$('img').src=image.url;$('[data-chart-image-error]').hidden=true;$('img').onload=()=>{$('[data-chart-image-error]').hidden=true;};
-      $('[data-chart-privacy]').textContent=image.is_public?'Visible with this image when its account is public. Captions and markers share the image’s visibility.':'This screenshot, caption, and markers are private.';
+      $('[data-chart-privacy]').textContent=readOnly
+        ? image.is_public?'This image is visible when its account is public.':'This image is private.'
+        : image.is_public?'Visible with this image when its account is public. Captions and markers share the image’s visibility.':'This screenshot, caption, and markers are private.';
       render();dialog.showModal();return true;
     },close,isOpen:()=>dialog.open,isDirty,isBusy:()=>busy
   };

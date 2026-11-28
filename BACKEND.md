@@ -40,6 +40,8 @@ Journal JSON mutations require the same Origin as the site and a body no larger 
 
 ## Stored data and accounting
 
+The current browser journal deliberately exposes only a calendar date, signed actual P&L, and optional screenshots. New manual entries are XAUUSD. `public/simple-trade.js` adapts this simple form to the retained accounting contract without a schema migration. Opening and saving an unchanged historical trade preserves its inputs and dated partial closes; editing its total or date records the requested single actual result. The server's legacy fields and APIs below remain available for existing records and clients, while the simple UI and PDF count recorded positive/negative results without exposing trade-status controls.
+
 `profiles` stores the owner key, unique handle, display name, bio, starting balance, visibility, and revision. Its old `risk_percent` column remains an internal compatibility value: profile edits preserve it and new profiles initialize it to one. There is no configurable profile-wide risk default. `trades` stores separate rows of original journal inputs. There is no embedded JSON trade list and no imported local Python database.
 
 New manual entries store the actual signed net dollar result in nullable `actual_pnl_input`. A value of zero is a recorded result, distinct from `null`. Replay settles this amount to cents and adds it directly to cash. Positive, negative, and zero settled amounts determine win, loss, and breakeven automatically. Fees are already included in the entered net result and are not deducted again. Cash settlements are sorted by close date/time, then stable parent creation time, parent ID, and row order.

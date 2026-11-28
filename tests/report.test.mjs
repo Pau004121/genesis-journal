@@ -18,25 +18,42 @@ const base=()=>({selected_month:'2026-11',is_owner:true,profile:{handle:'test-ac
 const output=bytes=>Buffer.from(bytes).toString('latin1');
 const pageCount=text=>(text.match(/\/Type \/Page\b/g)||[]).length;
 
-test('monthly PDF is actual PDF with financial separation, calendar, ledger and unknown R',async()=>{
+test('monthly PDF keeps financial separation and a simple date/profit/result ledger',async()=>{
   const input=base(),before=structuredClone(input),bytes=await createMonthlyReport(input,'2026-11',{jsPDF}),text=output(bytes);
   assert.equal(text.slice(0,8),'%PDF-1.3');assert.ok(text.endsWith('%%EOF'));assert.ok(pageCount(text)>=2);
-  for(const phrase of ['November 2026','Demo account','REALIZED NET P&L','Daily realized closes','Selected-month trade ledger','EURUSD','GBPUSD','Period funding: deposits','N/A','Full +$8.60'])assert.ok(text.includes(phrase),phrase);
-  assert.ok(text.includes('+$3.15'));assert.ok(text.includes('$153.15'));assert.doesNotMatch(text,/0\.00R|NaN|undefined|\[object Object\]/);assert.deepEqual(input,before);
+  for(const phrase of ['November 2026','Demo account','PROFIT / LOSS','Daily profit / loss','RESULT','EURUSD','GBPUSD','Period funding: deposits','Full +$8.60'])assert.ok(text.includes(phrase),phrase);
+  assert.ok(text.includes('+$3.15'));assert.ok(text.includes('$153.15'));assert.doesNotMatch(text,/R coverage|AVERAGE REALIZED R|PLAN R:R|TP HITS|\(STATUS\)|0\.00R|NaN|undefined|\[object Object\]/);assert.deepEqual(input,before);
+});
+
+test('date-only gold trades show signed profit/loss without instrument or advanced fields',async()=>{
+  const detail=base();detail.period_trades=[{id:'gold-1',date:'2026-11-28',symbol:'XAUUSD',pnl:100},{id:'gold-2',date:'2026-11-28',symbol:'XAUUSD',pnl:-89}];
+  detail.summary={...detail.summary,net_profit:11,final_balance:161,wins:1,losses:1,breakeven:0};detail.daily=[{date:'2026-11-28',pnl:11,trades:2,wins:1,losses:1}];
+  const text=output(await createMonthlyReport(detail,'2026-11',{jsPDF}));
+  assert.ok(text.includes('+$100.00'));assert.ok(text.includes('-$89.00'));assert.ok(text.includes('+$11.00'));assert.ok(text.includes('(Win)'));assert.ok(text.includes('(Loss)'));
+  assert.doesNotMatch(text,/INSTRUMENT|PLAN R:R|TP HITS|R coverage|\(STATUS\)|12:00/);
+});
+
+test('simple PDF counts every recorded signed result regardless of hidden legacy status',async()=>{
+  const detail=base();detail.period_trades=[{id:'old-partial',date:'2026-11-28',symbol:'XAUUSD',status:'partial',pnl:3,has_realized_pnl:true},
+    {id:'old-closed',date:'2026-11-28',symbol:'XAUUSD',status:'closed',pnl:-2,has_realized_pnl:true}];
+  detail.summary={...detail.summary,total_trades:1,wins:0,losses:1,win_rate:0,net_profit:1};
+  const text=output(await createMonthlyReport(detail,'2026-11',{jsPDF}));
+  assert.ok(text.includes('+$1.00'));assert.ok(text.includes('50.0%'));assert.ok(text.includes('1 / 1'));assert.ok(text.includes('2 recorded results'));assert.ok(text.includes('(Win)'));assert.ok(text.includes('(Loss)'));
+  assert.doesNotMatch(text,/Recorded P&L|\(partial\)|\(closed\)/);
 });
 
 test('long names, non-Latin fallback, large ledgers, and repeating headers paginate correctly',async()=>{
   const detail=base();detail.profile.display_name='Long portfolio name '.repeat(4)+'東京';
   detail.period_trades=Array.from({length:120},(_,i)=>({...detail.period_trades[0],id:'x'+i,symbol:'TEST'+i,tp_hits:Array.from({length:12},(_,j)=>j+1)}));
   const bytes=await createMonthlyReport(detail,'2026-11',{jsPDF}),text=output(bytes);
-  assert.ok(pageCount(text)>=6);assert.ok(text.includes('TEST0'));assert.ok(text.includes('TEST119'));assert.ok((text.match(/Trade ledger - continued/g)||[]).length>=3);
+  assert.ok(pageCount(text)>=5);assert.ok(text.includes('TEST0'));assert.ok(text.includes('TEST119'));assert.ok((text.match(/Trades - continued/g)||[]).length>=3);
   assert.ok(text.includes('unsupported characters'));assert.doesNotMatch(text,/\[object Object\]|NaN/);
 });
 
 test('empty months, exact selected-trade scope, and report-month mismatches are safe',async()=>{
   const empty=base();empty.period_trades=[];empty.daily=[];empty.performance_equity=[];const text=output(await createMonthlyReport(empty,'2026-11',{jsPDF}));
-  assert.ok(text.includes('No closes recorded in this month.'));assert.ok(text.includes('No selected-month trades to list.'));
-  const selected=output(await createMonthlyReport(base(),'2026-11',{jsPDF,selectedTradeIds:['a']}));assert.ok(selected.includes('EURUSD'));assert.ok(!selected.includes('GBPUSD'));assert.ok(selected.includes('1 parent trades'));
+  assert.ok(text.includes('No profit or loss recorded in this month.'));assert.ok(text.includes('No trades to list for this month.'));
+  const selected=output(await createMonthlyReport(base(),'2026-11',{jsPDF,selectedTradeIds:['a']}));assert.ok(selected.includes('EURUSD'));assert.ok(!selected.includes('GBPUSD'));assert.ok(selected.includes('1 trades in this ledger'));
   await assert.rejects(createMonthlyReport(base(),'2026-12',{jsPDF}),/month changed/);
   await assert.rejects(createMonthlyReport(base(),'2026-11',{jsPDF:null}),/library did not load/);
 });
@@ -48,7 +65,7 @@ test('selected screenshots embed locally with captions and point labels; failure
   assert.ok(text.includes('/Subtype /Image'));assert.ok(text.includes('Entry setup caption'));assert.ok(text.includes('Entry point'));assert.equal(calls.length,1);assert.equal(calls[0].options.credentials,'same-origin');assert.equal(calls[0].options.redirect,'error');
   detail.period_trades[0].images.push({id:'private',url:'/api/images/private',caption:'Missing private screenshot',annotations:[]});
   const warnings=[],broken=output(await createMonthlyReport(detail,'2026-11',{jsPDF,includeScreenshots:true,fetch:async()=>new Response('Not found',{status:404}),onWarning:message=>warnings.push(message)}));
-  assert.ok(broken.includes('Image unavailable'));assert.ok(broken.includes('Selected-month trade ledger'));assert.equal(warnings.length,2);
+  assert.ok(broken.includes('Image unavailable'));assert.ok(broken.includes('PROFIT / LOSS'));assert.equal(warnings.length,2);
 });
 
 test('external screenshot URLs are never fetched and selection cap bounds requests',async()=>{
