@@ -1,6 +1,6 @@
 # Genesis Journal
 
-A shared HTML trading journal with a dark green dashboard, monthly calendar, risk-based balances, public profiles, and chart screenshots.
+A shared HTML trading journal with a dark green dashboard, monthly calendar, actual-P&L balances, TP and Fib tags, public profiles, and chart screenshots.
 
 **Live site:** https://genesis-journal-pau.vercel.app
 
@@ -10,7 +10,7 @@ The app, API requests, and images stay on this address while the existing databa
 
 1. Open the app and create an account with a username and a 15–128 character password. No email or external sign-in is required. Save the recovery code shown after account creation; it is displayed only once.
 2. Create a profile, choose a starting balance, and choose whether your profile should be public.
-3. Add a trade with its date, time, trading session, instrument, direction, chosen risk amount in dollars, planned risk/reward, and win/loss/breakeven result.
+3. Add a trade with its date, time, trading session, instrument, direction, and actual signed net profit or loss in dollars. Optionally record planned R:R, the TP hit, and a Fib level or target note.
 4. Optionally attach up to four PNG, JPEG, or WebP screenshots, up to 5 MB each. Images are private unless you select **Show new images on my public profile**. Notes always remain private.
 5. Explore your calendar, R-multiples, win rate, profit factor, drawdown, and detailed trade ledger. Community profiles are read-only to everyone except their owner.
 
@@ -32,15 +32,19 @@ The header shows your current local date, 24-hour time, and an indicative FX ses
 
 For each journal entry, choose Asia, London, New York, overlap, Other, or Not set. The trade date and time remain exactly as entered; sessions are your selected labels. The journal displays the full date, time, and session and can filter by session. Existing entries remain Not set until edited. CSV exports include the saved session.
 
-## Balance and risk
+## Balance and trade results
 
-Choose the dollar amount you want to risk on each trade. There is no profile default and no 10% limit for manual entries. You can risk any positive amount that fits the balance before that trade, including the full balance. Risking $300 at 1:2 earns $600 for a win, loses $300 for a loss, or records zero profit for breakeven. The next trade uses the separate amount you choose. Money settles to cents with decimal half-up rounding.
+Enter the trade's actual net result: `+5.40` adds $5.40 to the balance, `-2.25` subtracts $2.25, and `0` records breakeven. For example, a $100 balance becomes $105.40 after a +$5.40 trade. Enter the amount after fees; the journal does not calculate or deduct them again. Win/loss/breakeven follows the settled amount automatically. Money settles to cents with decimal half-up rounding.
 
-Changing the starting balance, backdating a trade, editing an outcome, or deleting a trade replays balances in chronological order. Same-time trades use creation order. Chosen dollar risks stay fixed instead of resizing with the account. If a change would leave another trade's chosen risk larger than its available balance, the change is rejected and the saved journal stays intact.
+Changing the starting balance, backdating a trade, editing a result, or deleting a trade replays balances in chronological order. Same-time trades use creation order. Actual dollar results remain fixed when the starting balance changes. Actual losses may leave a negative balance, allowing the journal to record the result you enter.
 
-Historical percentage-based entries keep their original calculations. Opening one in the edit form shows its current dollar risk; saving that form converts the entry to the chosen fixed amount. The profile no longer has a default risk setting.
+Actual P&L alone does not establish the original risk, so actual-P&L entries show risk and realized R as unavailable. Optional planned R:R is metadata and never changes the entered P&L. R statistics use only trades with a known R value and show their coverage.
 
-Backtest studio supports SMA crossover and RSI mean reversion on clearly labelled synthetic samples or an OHLC CSV. Its strategy risk-percentage setting is separate from manual journal entries. Signals use completed candles and fill at the following open. Stops take priority when a bar touches both stop and target. Backtests are research results and do not modify your personal journal.
+TP tags record the highest target you select: No TP, TP 1, TP 2, TP 3, and so on. Breakdown totals count each selected tag once; a TP 3 tag does not automatically add TP 1 and TP 2 hits. Not recorded is distinct from No TP. The optional Fib field is a text note, not an automatic price calculation.
+
+Historical percentage-risk and cash-risk entries keep their original calculations. Opening one in the edit form shows its current P&L; saving the new form records that amount as actual P&L. The profile has no default risk setting.
+
+Backtest studio supports SMA crossover and RSI mean reversion on clearly labelled synthetic samples or an OHLC CSV. Its strategy risk-percentage setting and calculated results are separate from actual-P&L journal entries. Signals use completed candles and fill at the following open. Stops take priority when a bar touches both stop and target. Backtests are research results and do not modify your personal journal.
 
 ## Source and hosting
 

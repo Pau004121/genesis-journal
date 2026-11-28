@@ -116,3 +116,59 @@ test('cash amount and reward settle to exact cents and reject invalid or impreci
     trade('c', '2026-01-03', 'win', {risk_amount_input: 1020100000000, planned_rr: 80})];
   assert.throws(() => replayTrades({starting_balance: 100000000}, huge), /supported money range/);
 });
+
+const actual = (id, date, pnl, extra = {}) => ({id, date, time: '12:30', symbol: 'EURUSD', side: 'long',
+  actual_pnl_input: pnl, actual_planned_rr_input: null, ...extra});
+
+test('actual TradingView net profit adds directly without inventing risk or realized R', () => {
+  const result = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 5.40, {tp_hit: 2, fib_target: '1.618', outcome: 'loss', risk_amount_input: 99})]);
+  const row = result.trades[0];
+  assert.equal(result.final_balance, 105.40);
+  assert.equal(row.pnl, 5.40); assert.equal(row.actual_pnl_input, 5.40); assert.equal(row.outcome, 'win');
+  assert.equal(row.risk_amount, null); assert.equal(row.risk_percent, null); assert.equal(row.r_multiple, null);
+  assert.equal(row.planned_rr, null); assert.equal(row.risk_amount_input, null);
+  assert.equal(result.summary.total_r, null); assert.equal(result.summary.avg_r, null);
+  assert.equal(result.summary.r_trades_count, 0); assert.equal(result.summary.rr_trades_count, 0);
+  assert.equal(row.tp_hit, 2); assert.equal(row.fib_target, '1.618');
+  const withRR = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 5.40, {actual_planned_rr_input: 100})]);
+  assert.equal(withRR.final_balance, 105.40); assert.equal(withRR.summary.avg_rr, 100);
+  assert.equal(withRR.summary.r_trades_count, 0); assert.equal(withRR.summary.rr_trades_count, 1);
+});
+
+test('actual P&L settles before outcome classification and can record a negative balance', () => {
+  const rounded = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 0.004),
+    actual('b', '2026-01-02', -0.005), actual('c', '2026-01-03', 0.005)]);
+  assert.deepEqual(rounded.trades.map(row => [row.pnl, row.outcome]), [[0, 'breakeven'], [-0.01, 'loss'], [0.01, 'win']]);
+  assert.equal(rounded.final_balance, 100);
+  const negative = replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', -150), actual('b', '2026-01-02', 10)]);
+  assert.equal(negative.final_balance, -40);
+  assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', -150),
+    trade('b', '2026-01-02', 'win', {risk_amount_input: 1})]), /available balance/);
+});
+
+test('R and planned RR summaries use known subsets and report coverage', () => {
+  const result = replayTrades({starting_balance: 100}, [trade('a', '2026-01-01', 'win', {risk_amount_input: 10}),
+    actual('b', '2026-01-02', 5.4), actual('c', '2026-01-03', -3, {actual_planned_rr_input: 3}),
+    trade('d', '2026-01-04', 'loss')]);
+  assert.equal(result.summary.r_trades_count, 2); assert.equal(result.summary.total_r, 1); assert.equal(result.summary.avg_r, 0.5);
+  assert.equal(result.summary.rr_trades_count, 3); assert.equal(result.summary.avg_rr, 2.333);
+  const invalid = summarizeTrades([{pnl: 1, r_multiple: null, planned_rr: null},
+    {pnl: 1, r_multiple: Infinity, planned_rr: NaN}, {pnl: 0, r_multiple: 0, planned_rr: 2}], 100);
+  assert.equal(invalid.r_trades_count, 1); assert.equal(invalid.rr_trades_count, 1); assert.equal(invalid.total_r, 0);
+  assert.equal(summarizeTrades([], 100).total_r, 0);
+});
+
+test('TP statistics count only the exact recorded highest target and keep no-TP separate from unknown', () => {
+  const tags = [null, 0, 1, 2, 20, 2];
+  const result = replayTrades({starting_balance: 100}, tags.map((tp_hit, index) => actual(String(index), `2026-01-0${index + 1}`, 1, {tp_hit})));
+  assert.deepEqual(result.summary.tp_hit_counts, {'0': 1, '1': 1, '2': 2, '20': 1});
+  assert.equal(result.summary.tp_recorded_count, 5);
+  assert.equal(result.summary.tp_hit_counts['3'], undefined);
+});
+
+test('actual values and TP/Fib metadata reject nonfinite, fractional, unsafe, or malformed inputs', () => {
+  for (const pnl of [true, Infinity, 1e20]) assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', pnl)]), /Actual P&L/);
+  for (const tp_hit of [-1, 1.5, 1001, true, '1<script>']) assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 1, {tp_hit})]), /TP hit/);
+  for (const fib_target of ['x'.repeat(81), '1.618\n2.618', {}]) assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 1, {fib_target})]), /Fib target/);
+  assert.throws(() => replayTrades({starting_balance: 100}, [actual('a', '2026-01-01', 1, {actual_planned_rr_input: true})]), /Planned R:R/);
+});

@@ -97,27 +97,58 @@ function validateTrade(payload, profile, current) {
     throw new ApiError(400, 'Use a ticker with letters, numbers, or . _ : / -');
   }
   if (!['long', 'short'].includes(values.side)) throw new ApiError(400, 'Side must be long or short');
-  if (!['win', 'loss', 'breakeven'].includes(values.outcome)) throw new ApiError(400, 'Choose win, loss, or breakeven');
   const session = values.session === undefined ? 'unspecified' : values.session;
   if (!['asia', 'london', 'new_york', 'overlap', 'other', 'unspecified'].includes(session)) {
     throw new ApiError(400, 'Session must be asia, london, new_york, overlap, other, or unspecified');
   }
   let riskAmount = current?.risk_amount_input ?? null;
   let riskPercent = current?.risk_percent ?? 1;
-  if (Object.hasOwn(payload, 'risk_amount')) {
+  let actualPnl = current?.actual_pnl_input ?? null;
+  if (Object.hasOwn(payload, 'actual_pnl')) {
+    actualPnl = roundMoney(number(payload.actual_pnl, 'Actual P&L', -MAX_CASH_RISK, MAX_CASH_RISK));
+  }
+  const isActual = actualPnl !== null;
+  let actualRR = null, plannedRR, outcome;
+  if (isActual) {
+    const wasActual = current?.actual_pnl_input !== null && current?.actual_pnl_input !== undefined;
+    actualRR = wasActual ? current.actual_planned_rr_input ?? null : current?.planned_rr ?? null;
+    if (Object.hasOwn(payload, 'planned_rr')) {
+      actualRR = payload.planned_rr === null ? null : number(payload.planned_rr, 'Planned R:R', 0.01, 100);
+    }
+    plannedRR = actualRR ?? current?.planned_rr ?? 1;
+    outcome = actualPnl > 0 ? 'win' : actualPnl < 0 ? 'loss' : 'breakeven';
+    riskAmount = null;
+  } else if (Object.hasOwn(payload, 'risk_amount')) {
     riskAmount = roundMoney(number(payload.risk_amount, 'Risk amount', 0.01, MAX_CASH_RISK));
   } else if (Object.hasOwn(payload, 'risk_percent')) {
     // Compatibility for already captured percentage journals and API clients.
     riskPercent = number(payload.risk_percent, 'Risk percent', 0.01, 10);
     riskAmount = null;
   } else if (!current) {
-    throw new ApiError(400, 'Choose the dollar amount you want to risk on this trade');
+    throw new ApiError(400, 'Enter the actual net P&L for this trade');
+  }
+  if (!isActual) {
+    if (!['win', 'loss', 'breakeven'].includes(values.outcome)) throw new ApiError(400, 'Choose win, loss, or breakeven');
+    plannedRR = number(values.planned_rr, 'Planned R:R', 0.01, 100);
+    outcome = values.outcome;
+  }
+  let tpHit = current?.tp_hit ?? null;
+  if (Object.hasOwn(payload, 'tp_hit')) {
+    tpHit = payload.tp_hit === null ? null : number(payload.tp_hit, 'TP hit', 0, 1000);
+    if (tpHit !== null && !Number.isInteger(tpHit)) throw new ApiError(400, 'TP hit must be a whole number from 0 to 1000');
+  }
+  let target = current?.fib_target ?? null;
+  if (Object.hasOwn(payload, 'fib_target')) {
+    target = payload.fib_target === null ? null : text(payload.fib_target, 'Fib target', 80);
+    if (target && /[\u0000-\u001f\u007f]/.test(target)) throw new ApiError(400, 'Fib target must be a single line of up to 80 characters');
+    target ||= null;
   }
   return {
     date: day(values.date), time: clock, session, symbol, side: values.side,
-    planned_rr: number(values.planned_rr, 'Planned R:R', 0.01, 100),
+    planned_rr: plannedRR, actual_pnl_input: actualPnl, actual_planned_rr_input: actualRR,
     risk_percent: riskPercent, risk_amount_input: riskAmount,
-    outcome: values.outcome, notes: text(values.notes === undefined ? '' : values.notes, 'Notes', 2000),
+    tp_hit: tpHit, fib_target: target,
+    outcome, notes: text(values.notes === undefined ? '' : values.notes, 'Notes', 2000),
   };
 }
 
@@ -293,7 +324,7 @@ async function deleteImage(db, bucket, userId, payload) {
 }
 
 function assertSettlement(replay) {
-  const invalid = replay.trades.find(trade => trade.risk_amount <= 0 || (trade.outcome === 'win' && trade.pnl <= 0));
+  const invalid = replay.trades.find(trade => trade.actual_pnl_input === null && (trade.risk_amount <= 0 || (trade.outcome === 'win' && trade.pnl <= 0)));
   if (invalid) throw new ApiError(400, 'Increase starting balance, risk, or reward so every trade risks at least $0.01 and a win earns at least $0.01');
 }
 
@@ -328,9 +359,10 @@ async function detail(db, profile, selectedMonth, isOwner) {
   const daily = new Map();
   for (const trade of selected) {
     const key = trade.exit_time.slice(0, 10);
-    const day = daily.get(key) ?? {date: key, pnl: 0, trades: 0, wins: 0, losses: 0, r_multiple: 0};
+    const day = daily.get(key) ?? {date: key, pnl: 0, trades: 0, wins: 0, losses: 0, r_multiple: 0, r_trades_count: 0};
     day.pnl += moneyCents(trade.pnl); day.trades++; day.wins += trade.pnl > 0 ? 1 : 0;
-    day.losses += trade.pnl < 0 ? 1 : 0; day.r_multiple += trade.r_multiple;
+    day.losses += trade.pnl < 0 ? 1 : 0;
+    if (typeof trade.r_multiple === 'number' && Number.isFinite(trade.r_multiple)) { day.r_multiple += trade.r_multiple; day.r_trades_count++; }
     daily.set(key, day);
   }
   const equity = [{date: `${selectedMonth}-01T00:00:00`, value: opening}];
@@ -339,7 +371,7 @@ async function detail(db, profile, selectedMonth, isOwner) {
     profile: profileView(profile, replay), summary: summarizeTrades(selected, opening),
     lifetime_summary: replay.summary, trades: trades.map(trade => ({...tradeView(trade, isOwner), images: byTrade.get(trade.id) ?? []})),
     daily: [...daily.values()].map(day => ({...day, pnl: day.pnl / 100,
-      r_multiple: Math.round(day.r_multiple * 10000) / 10000})),
+      r_multiple: day.r_trades_count ? Math.round(day.r_multiple * 10000) / 10000 : null})),
     equity, months: [...new Set([...trades.map(trade => trade.exit_time.slice(0, 7)), selectedMonth])].sort(),
     selected_month: selectedMonth, is_owner: isOwner,
   };
@@ -417,15 +449,19 @@ async function changeTrade(db, userId, payload, operation, bucket) {
     let change;
     if (operation === 'add') {
       change = statement(db, `INSERT INTO trades
-        (id, profile_id, date, time, session, symbol, side, planned_rr, risk_percent, risk_amount_input, outcome, notes, created_at, updated_at)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+        (id, profile_id, date, time, session, symbol, side, planned_rr, risk_percent, risk_amount_input,
+          actual_pnl_input, actual_planned_rr_input, tp_hit, fib_target, outcome, notes, created_at, updated_at)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
       trade.id, profile.id, trade.date, trade.time, trade.session, trade.symbol, trade.side, trade.planned_rr,
-      trade.risk_percent, trade.risk_amount_input, trade.outcome, trade.notes, trade.created_at, trade.updated_at);
+      trade.risk_percent, trade.risk_amount_input, trade.actual_pnl_input, trade.actual_planned_rr_input,
+      trade.tp_hit, trade.fib_target, trade.outcome, trade.notes, trade.created_at, trade.updated_at);
     } else if (operation === 'update') {
       change = statement(db, `UPDATE trades SET date = ?, time = ?, session = ?, symbol = ?, side = ?, planned_rr = ?,
-        risk_percent = ?, risk_amount_input = ?, outcome = ?, notes = ?, updated_at = ?
+        risk_percent = ?, risk_amount_input = ?, actual_pnl_input = ?, actual_planned_rr_input = ?,
+        tp_hit = ?, fib_target = ?, outcome = ?, notes = ?, updated_at = ?
         WHERE id = ? AND profile_id = ? AND changes() = 1`,
       trade.date, trade.time, trade.session, trade.symbol, trade.side, trade.planned_rr, trade.risk_percent, trade.risk_amount_input,
+      trade.actual_pnl_input, trade.actual_planned_rr_input, trade.tp_hit, trade.fib_target,
       trade.outcome, trade.notes, stamp, trade.id, profile.id);
     } else {
       change = statement(db, 'DELETE FROM trades WHERE id = ? AND profile_id = ? AND changes() = 1', trade.id, profile.id);
@@ -496,7 +532,8 @@ export async function handleApi(request, env) {
         if (url.pathname === '/api/profile') return json(result);
         const fields = ['id', 'symbol', 'side', 'entry_time', 'exit_time', 'session', 'risk_percent', 'risk_amount_input', 'risk_amount',
           'planned_rr', 'outcome', 'pnl', 'r_multiple', 'balance_before', 'balance_after', 'entry_price',
-          'exit_price', 'stop_loss', 'take_profit', 'quantity', ...(isOwner ? ['notes'] : [])];
+          'exit_price', 'stop_loss', 'take_profit', 'quantity', 'actual_pnl_input', 'actual_planned_rr_input',
+          'tp_hit', 'fib_target', ...(isOwner ? ['notes'] : [])];
         const trades = result.trades.filter(trade => trade.exit_time.startsWith(selectedMonth));
         const lines = [fields.join(','), ...trades.map(trade => fields.map(field => csvValue(trade[field])).join(','))];
         return new Response('\uFEFF' + lines.join('\r\n'), {headers: {

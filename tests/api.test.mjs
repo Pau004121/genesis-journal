@@ -77,6 +77,8 @@ async function fixture(t) {
   }
   const trade = (changes = {}) => ({date: '2026-01-10', time: '12:00', symbol: 'EURUSD', side: 'long',
     planned_rr: 2, risk_percent: 1, outcome: 'win', notes: 'Private trading note', ...changes});
+  const actual = (changes = {}) => ({date: '2026-01-10', time: '12:00', symbol: 'EURUSD', side: 'long',
+    actual_pnl: 5.40, notes: 'Private actual-result note', ...changes});
   async function upload(user, tradeId, {data = PNG, type = 'image/png', name = 'chart.png', is_public, headers, env} = {}) {
     const form = new FormData();
     form.set('trade_id', tradeId);
@@ -87,7 +89,7 @@ async function fixture(t) {
   async function image(id, user, bucket = BUCKET) {
     return handleApi(new Request(`${ORIGIN}/api/images/${id}`, {headers: user ? {cookie: await cookie(user)} : {}}), {DB, BUCKET: bucket});
   }
-  return {DB, BUCKET, request, profile, trade, upload, image, cookie};
+  return {DB, BUCKET, request, profile, trade, actual, upload, image, cookie};
 }
 
 test('profiles use password sessions, expose no user IDs/email, and require sign-in to write', async t => {
@@ -235,7 +237,7 @@ test('cash risk supports more than ten percent and all available cash, with clea
   assert.equal(after.status, 400);
   assert.match(after.body.error, /available balance/);
   const missing = f.trade(); delete missing.risk_percent;
-  assert.match((await f.request('/api/trades', {user: 'alice', payload: missing})).body.error, /dollar amount/);
+  assert.match((await f.request('/api/trades', {user: 'alice', payload: missing})).body.error, /actual net P&L/);
   for (const risk_amount of [null, 0, -1, true, 'Infinity', 1e20]) {
     const invalid = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_amount})});
     assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
@@ -312,6 +314,138 @@ test('cash migration leaves existing captured percentages and journal totals unc
   assert.equal(saved.profile.balance, 10600);
   const raw = await DB.prepare('SELECT risk_percent,risk_amount_input FROM trades WHERE id = ?').bind('legacy-trade').first();
   assert.equal(raw.risk_percent, 3); assert.equal(raw.risk_amount_input, null);
+});
+
+test('actual TradingView result +5.40 adds to 100 without fabricating risk, R, or optional RR', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.actual({tp_hit: 2, fib_target: '1.618',
+    risk_amount: 'ignored', risk_percent: 'ignored', outcome: 'ignored'})});
+  assert.equal(added.status, 201, JSON.stringify(added.body));
+  const row = added.body.trade;
+  assert.equal(added.body.profile.balance, 105.40); assert.equal(row.pnl, 5.40); assert.equal(row.outcome, 'win');
+  for (const key of ['risk_amount', 'risk_percent', 'risk_amount_input', 'r_multiple', 'planned_rr', 'actual_planned_rr_input']) assert.equal(row[key], null, key);
+  assert.equal(row.actual_pnl_input, 5.40); assert.equal(row.tp_hit, 2); assert.equal(row.fib_target, '1.618');
+  const detail = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(detail.body.summary.net_profit, 5.40); assert.equal(detail.body.summary.total_r, null);
+  assert.equal(detail.body.summary.avg_r, null); assert.equal(detail.body.summary.avg_rr, null);
+  assert.equal(detail.body.summary.r_trades_count, 0); assert.equal(detail.body.summary.rr_trades_count, 0);
+  assert.deepEqual(detail.body.summary.tp_hit_counts, {'2': 1}); assert.equal(detail.body.summary.tp_recorded_count, 1);
+  assert.equal(detail.body.daily[0].r_multiple, null); assert.equal(detail.body.daily[0].r_trades_count, 0);
+  assert.equal(detail.body.trades[0].notes, undefined); assert.equal(detail.body.profile.owner_id, undefined);
+  const csv = await f.request('/api/trades.csv?handle=alice&month=2026-01');
+  const [header, line] = csv.body.trim().split('\r\n').map(text => text.split(','));
+  const values = Object.fromEntries(header.map((key, index) => [key, line[index]]));
+  assert.equal(values.r_multiple, ''); assert.equal(values.risk_amount, ''); assert.equal(values.planned_rr, '');
+  assert.equal(values.actual_pnl_input, '5.4'); assert.equal(values.tp_hit, '2'); assert.equal(values.fib_target, '1.618');
+  const changedBalance = await f.request('/api/profile', {user: 'alice', payload: {starting_balance: 200}});
+  assert.equal(changedBalance.body.profile.balance, 205.40);
+});
+
+test('actual updates, backdates, metadata clearing, and deletion reconcile calendar months', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  const first = await f.request('/api/trades', {user: 'alice', payload: f.actual({date: '2026-01-20', tp_hit: 2, fib_target: '1.618'})});
+  await f.request('/api/trades', {user: 'alice', payload: f.actual({date: '2026-02-01', actual_pnl: -2})});
+  const backdated = await f.request('/api/trades', {user: 'alice', payload: f.actual({date: '2026-01-01', actual_pnl: 10})});
+  assert.equal(backdated.body.profile.balance, 113.40);
+  const edited = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id,
+    actual_pnl: 7.25, planned_rr: 2.5, tp_hit: 3}});
+  assert.equal(edited.status, 200); assert.equal(edited.body.profile.balance, 115.25);
+  const note = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id, notes: 'Corrected fill'}});
+  assert.equal(note.body.trade.actual_pnl_input, 7.25); assert.equal(note.body.trade.planned_rr, 2.5);
+  assert.equal(note.body.trade.tp_hit, 3); assert.equal(note.body.trade.fib_target, '1.618');
+  const cleared = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id,
+    planned_rr: null, tp_hit: null, fib_target: null}});
+  assert.equal(cleared.body.trade.planned_rr, null); assert.equal(cleared.body.trade.tp_hit, null); assert.equal(cleared.body.trade.fib_target, null);
+  const february = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.deepEqual(february.body.equity.map(point => point.value), [117.25, 115.25]);
+  assert.equal(february.body.summary.net_profit, -2); assert.equal(february.body.summary.total_r, null);
+  assert.deepEqual(february.body.trades.map(trade => trade.date), ['2026-01-01', '2026-01-20', '2026-02-01']);
+  const deleted = await f.request('/api/trades/delete', {user: 'alice', payload: {trade_id: backdated.body.trade.id}});
+  assert.equal(deleted.body.profile.balance, 105.25);
+  const january = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(january.body.summary.net_profit, 7.25); assert.equal(january.body.daily[0].pnl, 7.25);
+});
+
+test('actual losses may make equity negative and settled zero records breakeven without risk requirements', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  const loss = await f.request('/api/trades', {user: 'alice', payload: f.actual({actual_pnl: -150})});
+  assert.equal(loss.status, 201); assert.equal(loss.body.profile.balance, -50); assert.equal(loss.body.trade.outcome, 'loss');
+  const empty = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.deepEqual(empty.body.equity.map(point => point.value), [-50]);
+  assert.equal(empty.body.summary.return_pct, null); assert.equal(empty.body.summary.max_drawdown_pct, null);
+  const zero = await f.request('/api/trades', {user: 'alice', payload: f.actual({date: '2026-02-01', actual_pnl: 0.004})});
+  assert.equal(zero.status, 201); assert.equal(zero.body.trade.pnl, 0); assert.equal(zero.body.trade.outcome, 'breakeven');
+  assert.equal(zero.body.profile.balance, -50);
+  const changed = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: loss.body.trade.id, actual_pnl: 0}});
+  assert.equal(changed.body.trade.outcome, 'breakeven'); assert.equal(changed.body.profile.balance, 100);
+});
+
+test('mixed histories report known R coverage and exact highest TP tags without cumulative assumptions', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100});
+  await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-01', risk_amount: 10})});
+  await f.request('/api/trades', {user: 'alice', payload: f.actual({date: '2026-01-02', tp_hit: 2, planned_rr: 3})});
+  await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-03', outcome: 'loss'})});
+  let detail = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(detail.body.summary.r_trades_count, 2); assert.equal(detail.body.summary.total_r, 1); assert.equal(detail.body.summary.avg_r, 0.5);
+  assert.equal(detail.body.summary.rr_trades_count, 3); assert.equal(detail.body.summary.avg_rr, 2.333);
+  const tags = [null, 0, 1, 2, 20];
+  for (let index = 0; index < tags.length; index++) await f.request('/api/trades', {user: 'alice', payload: f.actual({
+    date: `2026-02-0${index + 1}`, actual_pnl: 1, tp_hit: tags[index]})});
+  detail = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.deepEqual(detail.body.summary.tp_hit_counts, {'0': 1, '1': 1, '2': 1, '20': 1});
+  assert.equal(detail.body.summary.tp_recorded_count, 4); assert.equal(detail.body.summary.r_trades_count, 0);
+  assert.equal(detail.body.summary.total_r, null); assert.equal(detail.body.summary.tp_hit_counts['3'], undefined);
+});
+
+test('actual metadata validates numeric bounds and CSV text safely while preserving owner isolation', async t => {
+  const f = await fixture(t); await f.profile('alice', {starting_balance: 100}); await f.profile('bob');
+  const invalid = [{actual_pnl: null}, {actual_pnl: true}, {actual_pnl: '5.4; DROP TABLE trades'}, {actual_pnl: 'Infinity'},
+    {actual_pnl: 1e20}, {tp_hit: -1}, {tp_hit: 1.5}, {tp_hit: 1001}, {tp_hit: true}, {tp_hit: '2<script>'},
+    {fib_target: 'x'.repeat(81)}, {fib_target: {}}, {fib_target: '1.618\n2.618'}, {planned_rr: 0}, {planned_rr: 101}];
+  for (const changes of invalid) {
+    const result = await f.request('/api/trades', {user: 'alice', payload: f.actual(changes)});
+    assert.equal(result.status, 400, JSON.stringify({changes, result}));
+  }
+  assert.equal((await f.request('/api/profile?handle=alice&month=2026-01')).body.trades.length, 0);
+  const target = '=HYPERLINK("https://example.test","open")';
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.actual({fib_target: target, tp_hit: 1000})});
+  assert.equal(added.status, 201); assert.equal(added.body.trade.fib_target, target);
+  assert.equal((await f.request('/api/trades/update', {user: 'bob', payload: {trade_id: added.body.trade.id, actual_pnl: 999}})).status, 404);
+  assert.equal((await f.request('/api/trades/delete', {user: 'bob', payload: {trade_id: added.body.trade.id}})).status, 404);
+  const csv = await f.request('/api/trades.csv?handle=alice&month=2026-01');
+  assert.ok(csv.body.includes('actual_pnl_input,actual_planned_rr_input,tp_hit,fib_target'));
+  assert.ok(csv.body.includes("\"'=HYPERLINK(\"\"https://example.test\"\""));
+});
+
+test('explicit actual P&L converts only the chosen legacy trade and keeps optional planned RR', async t => {
+  const f = await fixture(t); await f.profile('alice');
+  const legacy = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_amount: 300})});
+  const converted = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: legacy.body.trade.id, actual_pnl: 5.4}});
+  assert.equal(converted.status, 200); assert.equal(converted.body.trade.planned_rr, 2);
+  assert.equal(converted.body.trade.actual_planned_rr_input, 2); assert.equal(converted.body.trade.actual_pnl_input, 5.4);
+  assert.equal(converted.body.trade.risk_amount_input, null); assert.equal(converted.body.trade.r_multiple, null);
+  assert.equal(converted.body.profile.balance, 10005.4);
+  const raw = await f.DB.prepare('SELECT risk_amount_input,actual_pnl_input,planned_rr FROM trades WHERE id = ?').bind(legacy.body.trade.id).first();
+  assert.equal(raw.risk_amount_input, null); assert.equal(raw.actual_pnl_input, 5.4); assert.equal(raw.planned_rr, 2);
+});
+
+test('actual-PnL migration preserves existing percentage and cash ledgers without retroconversion', async t => {
+  const DB = new D1Database(':memory:'); t.after(() => DB.close());
+  const actualIndex = migrationFiles.indexOf('0005_actual_pnl.sql'); assert.ok(actualIndex >= 0);
+  for (let index = 0; index < migrations.length; index++) if (index !== actualIndex) await DB.exec(migrations[index]);
+  const actorCookie = await testSession(DB, 'alice'); const stamp = '2026-01-01T00:00:00Z';
+  await DB.prepare(`INSERT INTO profiles (id,owner_id,handle,display_name,starting_balance,risk_percent,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?)`).bind('legacy-profile', 'alice', 'alice', 'Alice', 10000, 1, stamp, stamp).run();
+  const insert = `INSERT INTO trades (id,profile_id,date,time,symbol,side,planned_rr,risk_percent,risk_amount_input,outcome,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`;
+  await DB.prepare(insert).bind('percent', 'legacy-profile', '2026-01-10', '12:00', 'EURUSD', 'long', 2, 2, null, 'win', stamp, stamp).run();
+  await DB.prepare(insert).bind('cash', 'legacy-profile', '2026-01-11', '12:00', 'EURUSD', 'short', 2, 1, 300, 'loss', stamp, stamp).run();
+  const detail = async () => (await handleApi(new Request(`${ORIGIN}/api/profile?handle=alice&month=2026-01`, {headers: {cookie: actorCookie}}), {DB})).json();
+  const before = await detail(); await DB.exec(migrations[actualIndex]); const after = await detail();
+  assert.deepEqual(after.summary, before.summary); assert.deepEqual(after.equity, before.equity);
+  assert.deepEqual(after.trades.map(trade => [trade.id, trade.risk_amount, trade.pnl]), [['percent', 200, 400], ['cash', 300, -300]]);
+  assert.ok(after.trades.every(trade => trade.actual_pnl_input === null && trade.tp_hit === null && trade.fib_target === null));
+  assert.equal(after.profile.balance, 10100); assert.equal(after.summary.tp_recorded_count, 0);
 });
 
 test('editing/deleting a prior trade recomputes every subsequent cash risk', async t => {
