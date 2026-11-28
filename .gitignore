@@ -1,0 +1,9 @@
+dist/
+site.tar.gz
+node_modules/
+.local/
+.env
+.env.*
+!.env.example
+worker/assets.generated.js
+.sites-runtime/

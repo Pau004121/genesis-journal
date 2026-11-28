@@ -1,2 +1,62 @@
-# genesis-journal
-Shared HTML trading journal with percentage risk, monthly calendars, saved profiles, and chart screenshots.
+# Genesis Journal
+
+A shared HTML trading journal with a dark green dashboard, monthly calendar, risk-based balances, public profiles, and chart screenshots.
+
+**Live site:** https://genesis-trade-journal-pau.icy-lamp-1597.chatgpt.site
+
+## Use the journal
+
+1. Open the live site and choose **Sign in to save**. Authentication uses ChatGPT sign-in through the hosting platform.
+2. Create a profile, choose a starting balance, and set a default risk percentage. Choose whether your profile should be public.
+3. Add a trade with its date, time, instrument, direction, risk percentage, planned risk/reward, and win/loss/breakeven result.
+4. Optionally attach up to four PNG, JPEG, or WebP screenshots, up to 5 MB each. Images are private unless you select **Show new images on my public profile**. Notes always remain private.
+5. Explore your calendar, R-multiples, win rate, profit factor, drawdown, and detailed trade ledger. Community profiles are read-only to everyone except their owner.
+
+Trades and images are saved to a hosted database and private object storage. They are available on another device after signing in. Browser storage holds only display preferences. Existing local Python data is not published or imported automatically.
+
+## Balance and risk
+
+Each trade risks its saved percentage of the balance immediately before it. A $10,000 balance at 1% risks $100. A 1:2 win earns $200, leaving $10,200; the next 1% trade risks $102. A loss loses one unit of risk; breakeven records zero profit. Amounts settle to cents with decimal half-up rounding.
+
+Changing the starting balance, backdating a trade, editing an outcome, or deleting a trade replays later balances in chronological order. Same-time trades use creation order. Changing the default risk percentage affects new trades; existing trades retain their saved risk percentage, which you can edit individually.
+
+Backtest studio supports SMA crossover and RSI mean reversion on clearly labelled synthetic samples or an OHLC CSV. Signals use completed candles and fill at the following open. Stops take priority when a bar touches both stop and target. Backtests are research results and do not modify your personal journal.
+
+## Source and hosting
+
+The browser interface is HTML, CSS, and JavaScript in `public/`. A Cloudflare-compatible JavaScript Worker serves it and provides the authenticated API. SQLite-compatible D1 stores profiles and trades; R2 stores chart images behind access checks. This backend provides cross-device saving and server-enforced ownership.
+
+GitHub hosts the source code. [GitHub Pages serves static files](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages); the shared app uses the hosted Worker, database, and sign-in. `docs/index.html` is an optional GitHub Pages entry that opens the live app.
+
+## Local development
+
+Requires Node.js 22.13 or newer (Node 24 recommended) and pnpm 11.25.0.
+
+```sh
+pnpm install
+pnpm build
+pnpm dev
+```
+
+Open http://127.0.0.1:8878. Preview is anonymous by default. Local-only test identities are at `/__dev/login?actor=alice` and `/__dev/login?actor=bob`; `/__dev/logout` returns to anonymous browsing. These routes exist only in `scripts/dev.mjs`, bind to loopback, and are excluded from the production Worker. Local test records and images stay under ignored `.local/`.
+
+```sh
+pnpm test
+pnpm build
+pnpm validate
+```
+
+Production identity comes exclusively from the hosting platform. Do not expose this Worker through a deployment that accepts untrusted `oai-authenticated-user-id` headers. Every profile, trade, and private image mutation is scoped to the authenticated owner on the server. The API rejects stale revisions, cross-origin writes, invalid uploads, and changes to other users' records.
+
+## Files
+
+- `public/index.html`, `styles.css`, `app.js`: the interface.
+- `worker/api.js`: profiles, owner-only mutations, and gated image storage.
+- `worker/domain.js`: decimal accounting, chronological replay, and statistics.
+- `worker/backtest.js`: research strategies, sample prices, and CSV parsing.
+- `drizzle/`: schema-only database migrations.
+- `scripts/build.mjs`: bundles HTML assets and Worker for hosting.
+- `scripts/dev.mjs`: loopback-only development server.
+- `tests/`: accounting, authorization, privacy, concurrency, upload, and execution checks.
+
+The example journal and generated prices are illustrative synthetic data. This app records research and demo outcomes; it does not connect to a broker.

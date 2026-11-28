@@ -1,0 +1,433 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { D1Database } from '../scripts/sqlite-d1.mjs';
+import { handleApi } from '../worker/api.js';
+
+const ORIGIN = 'https://journal.example';
+const migration = await readFile(new URL('../drizzle/0000_initial.sql', import.meta.url), 'utf8');
+const imageMigration = await readFile(new URL('../drizzle/0001_trade_images.sql', import.meta.url), 'utf8');
+const PNG = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64'));
+
+class TestBucket {
+  objects = new Map();
+  puts = 0;
+  async put(key, data) {
+    this.puts++;
+    this.objects.set(key, new Uint8Array(data).slice());
+    if (this.afterPut) await this.afterPut(key);
+  }
+  async get(key) { const bytes = this.objects.get(key); return bytes ? {body: bytes.slice()} : null; }
+  async delete(keys) {
+    if (this.failDelete) throw new Error('Simulated R2 cleanup failure');
+    for (const key of Array.isArray(keys) ? keys : [keys]) this.objects.delete(key);
+  }
+}
+
+async function fixture(t) {
+  const DB = new D1Database(':memory:');
+  await DB.exec(migration);
+  await DB.exec(imageMigration);
+  const BUCKET = new TestBucket();
+  t.after(() => DB.close());
+  async function request(path, {user, payload, method, headers = {}, rawBody, form} = {}) {
+    const requestHeaders = new Headers(headers);
+    if (user) requestHeaders.set('oai-authenticated-user-id', user);
+    const verb = method ?? (payload !== undefined || rawBody !== undefined || form ? 'POST' : 'GET');
+    if (verb === 'POST') {
+      if (!requestHeaders.has('origin')) requestHeaders.set('origin', ORIGIN);
+      if (!form && !requestHeaders.has('content-type')) requestHeaders.set('content-type', 'application/json');
+    }
+    const body = form ?? rawBody ?? (payload !== undefined ? JSON.stringify(payload) : undefined);
+    const response = await handleApi(new Request(ORIGIN + path, {method: verb, headers: requestHeaders, body}), {DB, BUCKET});
+    const content = response.headers.get('content-type')?.includes('application/json') ? await response.json() : await response.text();
+    return {status: response.status, body: content, response};
+  }
+  async function profile(user, changes = {}) {
+    const response = await request('/api/profile', {user, payload: {
+      display_name: user, handle: user.toLowerCase().replaceAll('_', '-'), bio: '',
+      starting_balance: 10000, risk_percent: 1, is_public: true, ...changes,
+    }});
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    return response.body.profile;
+  }
+  const trade = (changes = {}) => ({date: '2026-01-10', time: '12:00', symbol: 'EURUSD', side: 'long',
+    planned_rr: 2, risk_percent: 1, outcome: 'win', notes: 'Private trading note', ...changes});
+  async function upload(user, tradeId, {data = PNG, type = 'image/png', name = 'chart.png', is_public, headers} = {}) {
+    const form = new FormData();
+    form.set('trade_id', tradeId);
+    form.set('file', new File([data], name, {type}));
+    if (is_public !== undefined) form.set('is_public', is_public);
+    return request('/api/images', {user, form, headers});
+  }
+  async function image(id, user, bucket = BUCKET) {
+    return handleApi(new Request(`${ORIGIN}/api/images/${id}`, {headers: user ? {'oai-authenticated-user-id': user} : {}}), {DB, BUCKET: bucket});
+  }
+  return {DB, BUCKET, request, profile, trade, upload, image};
+}
+
+test('profiles use Sites identity, expose no user IDs/email, and require sign-in to write', async t => {
+  const f = await fixture(t);
+  const anon = await f.request('/api/session');
+  assert.deepEqual(anon.body, {user: null, profile: null});
+  assert.equal((await f.request('/api/profile', {payload: {owner_id: 'alice'}})).status, 401);
+  const emailOnly = await f.request('/api/session', {headers: {'oai-authenticated-user-email': 'alice@example.test'}});
+  assert.equal(emailOnly.body.user, null);
+  await f.profile('alice', {display_name: 'Alice', bio: 'A demo journal'});
+  const session = await f.request('/api/session', {user: 'alice', headers: {'oai-authenticated-user-email': 'secret@example.test'}});
+  assert.deepEqual(session.body.user, {signed_in: true});
+  assert.equal(session.body.profile.handle, 'alice');
+  assert.equal('owner_id' in session.body.profile, false);
+  assert.equal(JSON.stringify(session.body).includes('secret@example.test'), false);
+  assert.equal((await f.DB.prepare('SELECT COUNT(*) AS count FROM profiles WHERE owner_id = ?').bind('alice').first()).count, 1);
+});
+
+test('public reads omit notes and private profiles are visible only to their owner', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  await f.profile('bob', {is_public: false});
+  await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  await f.request('/api/trades', {user: 'bob', payload: f.trade({notes: 'Bob secret'})});
+  const list = await f.request('/api/profiles');
+  assert.deepEqual(list.body.profiles.map(profile => profile.handle), ['alice']);
+  const publicRead = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(publicRead.status, 200);
+  assert.equal(publicRead.body.is_owner, false);
+  assert.equal(publicRead.body.trades[0].notes, undefined);
+  assert.equal(publicRead.body.trades[0].profile_id, undefined);
+  assert.equal(publicRead.body.profile.owner_id, undefined);
+  const ownerRead = await f.request('/api/profile?handle=alice&month=2026-01', {user: 'alice'});
+  assert.equal(ownerRead.body.is_owner, true);
+  assert.equal(ownerRead.body.trades[0].notes, 'Private trading note');
+  assert.equal((await f.request('/api/profile?handle=bob&month=2026-01')).status, 404);
+  assert.equal((await f.request('/api/profile?handle=bob&month=2026-01', {user: 'alice'})).status, 404);
+  assert.equal((await f.request('/api/trades.csv?handle=bob&month=2026-01')).status, 404);
+  assert.equal((await f.request('/api/profile?handle=bob&month=2026-01', {user: 'bob'})).status, 200);
+});
+
+test('a second actor cannot edit/delete foreign trades or reassign profile ownership', async t => {
+  const f = await fixture(t);
+  const alice = await f.profile('alice');
+  const bob = await f.profile('bob');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const tradeId = added.body.trade.id;
+  for (const operation of ['update', 'delete']) {
+    const response = await f.request(`/api/trades/${operation}`, {user: 'bob', payload: {trade_id: tradeId, ...f.trade(), outcome: 'loss', profile_id: alice.id}});
+    assert.equal(response.status, 404, JSON.stringify(response.body));
+  }
+  const forged = await f.request('/api/profile', {user: 'bob', payload: {owner_id: 'alice', id: alice.id, display_name: 'Bob changed'}});
+  assert.equal(forged.status, 200);
+  assert.equal(forged.body.profile.id, bob.id);
+  const original = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(original.body.profile.display_name, 'alice');
+  assert.equal(original.body.trades[0].pnl, 200);
+});
+
+test('compounded risk replays chronological trades and reconciles monthly totals and equity', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const win = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-03'})});
+  assert.equal(win.status, 201);
+  assert.equal(win.body.trade.risk_amount, 100);
+  assert.equal(win.body.trade.pnl, 200);
+  const loss = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-02-04', outcome: 'loss'})});
+  assert.equal(loss.body.trade.risk_amount, 102);
+  assert.equal(loss.body.profile.balance, 10098);
+  await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-02'})});
+  const january = await f.request('/api/profile?handle=alice&month=2026-01', {user: 'alice'});
+  assert.deepEqual(january.body.trades.map(trade => trade.date), ['2026-01-02', '2026-01-03', '2026-02-04']);
+  assert.deepEqual(january.body.trades.map(trade => trade.risk_amount), [100, 102, 104.04]);
+  assert.equal(january.body.summary.net_profit, 404);
+  assert.equal(january.body.summary.total_r, 4);
+  assert.equal(january.body.profile.balance, 10299.96);
+  assert.equal(january.body.lifetime_summary.net_profit, 299.96);
+  assert.equal(january.body.daily.reduce((total, day) => total + day.pnl, 0), 404);
+  assert.deepEqual(january.body.equity.map(point => point.value), [10000, 10200, 10404]);
+  const february = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.equal(february.body.summary.net_profit, -104.04);
+  assert.equal(february.body.summary.losses, 1);
+  assert.deepEqual(february.body.equity.map(point => point.value), [10404, 10299.96]);
+  assert.deepEqual(february.body.months, ['2026-01', '2026-02']);
+});
+
+test('starting balance changes replay history; default risk changes future trades only', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const update = await f.request('/api/profile', {user: 'alice', payload: {starting_balance: 20000, risk_percent: 2}});
+  assert.equal(update.status, 200);
+  assert.equal(update.body.profile.balance, 20400);
+  const next = await f.request('/api/trades', {user: 'alice', payload: {date: '2026-02-01', side: 'short', planned_rr: 1, outcome: 'win'}});
+  assert.equal(next.body.trade.risk_percent, 2);
+  assert.equal(next.body.trade.risk_amount, 408);
+  assert.equal(next.body.trade.pnl, 408);
+  const detail = await f.request('/api/profile?handle=alice&month=2026-02');
+  assert.equal(detail.body.trades[0].risk_percent, 1);
+  assert.equal(detail.body.trades[0].risk_amount, 200);
+  assert.equal(detail.body.profile.balance, 20808);
+});
+
+test('editing/deleting a prior trade recomputes every subsequent cash risk', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const first = await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-01'})});
+  await f.request('/api/trades', {user: 'alice', payload: f.trade({date: '2026-01-02'})});
+  const changed = await f.request('/api/trades/update', {user: 'alice', payload: {trade_id: first.body.trade.id, outcome: 'loss', notes: 'Corrected'}});
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.trade.pnl, -100);
+  assert.equal(changed.body.profile.balance, 10098);
+  const deleted = await f.request('/api/trades/delete', {user: 'alice', payload: {trade_id: first.body.trade.id}});
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.body.profile.balance, 10200);
+  const detail = await f.request('/api/profile?handle=alice&month=2026-01', {user: 'alice'});
+  assert.equal(detail.body.trades.length, 1);
+  assert.equal(detail.body.trades[0].risk_amount, 100);
+  assert.equal(detail.body.profile.revision, 4);
+});
+
+test('concurrent additions are atomic and explicit stale revisions reject overwrite', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const responses = await Promise.all(Array.from({length: 16}, (_, index) => f.request('/api/trades', {
+    user: 'alice', payload: f.trade({date: `2026-03-${String(index + 1).padStart(2, '0')}`, outcome: 'loss'}),
+  })));
+  assert.ok(responses.every(response => response.status === 201), JSON.stringify(responses));
+  const detail = await f.request('/api/profile?handle=alice&month=2026-03');
+  assert.equal(detail.body.trades.length, 16);
+  assert.equal(new Set(detail.body.trades.map(trade => trade.id)).size, 16);
+  assert.equal(detail.body.profile.revision, 16);
+  assert.equal(detail.body.summary.losses, 16);
+  const stale = await f.request('/api/trades', {user: 'alice', payload: {...f.trade(), revision: 0}});
+  assert.equal(stale.status, 409);
+  const current = await f.request('/api/profile', {user: 'alice', payload: {bio: 'Saved with revision', revision: 16}});
+  assert.equal(current.status, 200);
+  assert.equal(current.body.profile.revision, 17);
+  assert.equal((await f.request('/api/profile', {user: 'alice', payload: {bio: 'Stale', revision: 16}})).status, 409);
+});
+
+test('CSRF, body size, content type, malformed JSON, and input bounds are enforced', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  assert.equal((await f.request('/api/trades', {user: 'alice', payload: f.trade(), headers: {origin: 'https://attacker.example'}})).status, 403);
+  const noOrigin = await handleApi(new Request(ORIGIN + '/api/trades', {method: 'POST',
+    headers: {'oai-authenticated-user-id': 'alice', 'content-type': 'application/json'}, body: JSON.stringify(f.trade())}), {DB: f.DB});
+  assert.equal(noOrigin.status, 403);
+  assert.equal((await f.request('/api/trades', {user: 'alice', payload: f.trade(), headers: {'sec-fetch-site': 'cross-site'}})).status, 403);
+  assert.equal((await f.request('/api/trades', {user: 'alice', payload: f.trade(), headers: {'content-type': 'text/plain'}})).status, 415);
+  assert.equal((await f.request('/api/trades', {user: 'alice', rawBody: '{bad json'})).status, 400);
+  assert.equal((await f.request('/api/trades', {user: 'alice', rawBody: 'x'.repeat(1024 * 1024 + 1)})).status, 413);
+  for (const changes of [{date: '2026-02-30'}, {date: '2101-01-01'}, {time: '24:00'}, {planned_rr: 0},
+    {planned_rr: 101}, {risk_percent: 0}, {risk_percent: 11}, {risk_percent: true}, {risk_percent: null}, {risk_percent: 'Infinity'},
+    {notes: 'x'.repeat(2001)}, {side: 'buy'}, {outcome: 'unknown'}, {symbol: 'x'.repeat(21)}]) {
+    const result = await f.request('/api/trades', {user: 'alice', payload: f.trade(changes)});
+    assert.equal(result.status, 400, JSON.stringify({changes, result}));
+  }
+  assert.equal((await f.request('/api/profile?handle=alice&month=2026-13')).status, 400);
+  assert.equal((await f.request('/api/profile', {user: 'alice', payload: {starting_balance: 99}})).status, 400);
+  assert.equal((await f.request('/api/profile', {user: 'alice', payload: {starting_balance: null}})).status, 400);
+  assert.equal((await f.request('/api/profile', {user: 'alice', payload: {is_public: 1}})).status, 400);
+  assert.equal((await f.request('/api/profile?handle=alice&month=2026-01')).body.trades.length, 0);
+});
+
+test('handle uniqueness is case insensitive and each user owns one profile', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const conflict = await f.request('/api/profile', {user: 'bob', payload: {handle: 'ALICE', display_name: 'Bob'}});
+  assert.equal(conflict.status, 409);
+  const renamed = await f.request('/api/profile', {user: 'alice', payload: {handle: 'alice-updated'}});
+  assert.equal(renamed.status, 200);
+  const rows = await f.DB.prepare('SELECT id FROM profiles WHERE owner_id = ?').bind('alice').all();
+  assert.equal(rows.results.length, 1);
+  assert.equal((await f.request('/api/profile?handle=alice&month=2026-01')).status, 404);
+  assert.equal((await f.request('/api/profile?handle=alice-updated&month=2026-01')).status, 200);
+  const reserved = await f.request('/api/profile', {user: 'bob', payload: {handle: 'DeMo', display_name: 'Bob'}});
+  assert.equal(reserved.status, 400);
+  assert.match(reserved.body.error, /reserved for the sample journal/);
+  assert.equal((await f.request('/api/session', {user: 'bob'})).body.profile, null);
+});
+
+test('ledger overflow rejects the mutation as 400 and leaves the saved journal intact', async t => {
+  const f = await fixture(t);
+  await f.profile('alice', {starting_balance: 100000000, risk_percent: 10});
+  let reachedLimit = false;
+  let savedTrades = 0;
+  let savedBalance = 100000000;
+  for (let index = 0; index < 12; index++) {
+    const response = await f.request('/api/trades', {user: 'alice', payload: f.trade({
+      date: `2026-01-${String(index + 1).padStart(2, '0')}`, risk_percent: 10, planned_rr: 100,
+    })});
+    if (response.status === 400) {
+      assert.match(response.body.error, /supported money range/);
+      reachedLimit = true;
+      break;
+    }
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    savedTrades++;
+    savedBalance = response.body.profile.balance;
+  }
+  assert.ok(reachedLimit);
+  const detail = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.trades.length, savedTrades);
+  assert.equal(detail.body.profile.balance, savedBalance);
+});
+
+test('CSV has accurate derived money, blank unknown execution values, and private notes only for owner', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  await f.request('/api/trades', {user: 'alice', payload: f.trade({notes: '=PRIVATE()'})});
+  const publicCsv = await f.request('/api/trades.csv?handle=alice&month=2026-01');
+  assert.equal(publicCsv.status, 200);
+  assert.equal(publicCsv.body.includes('notes'), false);
+  assert.equal(publicCsv.body.includes('PRIVATE'), false);
+  assert.ok(publicCsv.body.includes('risk_percent,risk_amount,planned_rr,outcome,pnl,r_multiple,balance_before,balance_after'));
+  assert.ok(publicCsv.body.includes(',1,100,2,win,200,2,10000,10200,,,,,'));
+  const ownCsv = await f.request('/api/trades.csv?handle=alice&month=2026-01', {user: 'alice'});
+  assert.ok(ownCsv.body.includes('notes'));
+  assert.ok(ownCsv.body.includes("'=PRIVATE()"));
+});
+
+test('tiny win is rejected without saving and decimal money is rounded half-up', async t => {
+  const f = await fixture(t);
+  await f.profile('alice', {starting_balance: 100});
+  const tiny = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_percent: 0.01, planned_rr: 0.01})});
+  assert.equal(tiny.status, 400);
+  const rounded = await f.request('/api/trades', {user: 'alice', payload: f.trade({risk_percent: 0.29, planned_rr: 0.5})});
+  assert.equal(rounded.status, 201);
+  assert.equal(rounded.body.trade.risk_amount, 0.29);
+  assert.equal(rounded.body.trade.pnl, 0.15);
+});
+
+test('trade images default to private; public access requires both image and profile visibility', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  await f.profile('bob');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const privateUpload = await f.upload('alice', added.body.trade.id);
+  assert.equal(privateUpload.status, 201, JSON.stringify(privateUpload.body));
+  assert.equal(privateUpload.body.image.is_public, false);
+  assert.equal(privateUpload.body.image.url, `/api/images/${privateUpload.body.image.id}`);
+  assert.equal('object_key' in privateUpload.body.image, false);
+  const publicUpload = await f.upload('alice', added.body.trade.id, {is_public: 'true'});
+  assert.equal(publicUpload.status, 201);
+  assert.equal((await f.image(privateUpload.body.image.id)).status, 404);
+  assert.equal((await f.image(privateUpload.body.image.id, 'bob')).status, 404);
+  const ownImage = await f.image(privateUpload.body.image.id, 'alice');
+  assert.equal(ownImage.status, 200);
+  assert.equal(ownImage.headers.get('content-type'), 'image/png');
+  assert.equal(ownImage.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(new Uint8Array(await ownImage.arrayBuffer()), PNG);
+  assert.equal((await f.image(publicUpload.body.image.id)).status, 200);
+  const anonymous = await f.request('/api/profile?handle=alice&month=2026-01');
+  assert.deepEqual(anonymous.body.trades[0].images.map(image => image.id), [publicUpload.body.image.id]);
+  const own = await f.request('/api/profile?handle=alice&month=2026-01', {user: 'alice'});
+  assert.equal(own.body.trades[0].images.length, 2);
+  assert.equal(JSON.stringify(own.body).includes('trade-images/'), false);
+  await f.request('/api/profile', {user: 'alice', payload: {is_public: false}});
+  assert.equal((await f.image(publicUpload.body.image.id)).status, 404);
+  assert.equal((await f.image(publicUpload.body.image.id, 'alice')).status, 200);
+});
+
+test('image uploads/deletes require owner identity and same-origin requests before storing bytes', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  await f.profile('bob');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  assert.equal((await f.upload(undefined, added.body.trade.id)).status, 401);
+  assert.equal((await f.upload('bob', added.body.trade.id)).status, 404);
+  assert.equal((await f.upload('alice', added.body.trade.id, {headers: {origin: 'https://attacker.example'}})).status, 403);
+  assert.equal(f.BUCKET.puts, 0);
+  const uploaded = await f.upload('alice', added.body.trade.id, {is_public: 'true'});
+  const imageId = uploaded.body.image.id;
+  assert.equal((await f.request('/api/images/delete', {user: 'bob', payload: {image_id: imageId}})).status, 404);
+  assert.equal((await f.request('/api/images/delete', {payload: {image_id: imageId}})).status, 401);
+  assert.equal((await f.image(imageId)).status, 200);
+  const removed = await f.request('/api/images/delete', {user: 'alice', payload: {image_id: imageId}});
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.deleted, true);
+  assert.equal((await f.image(imageId, 'alice')).status, 404);
+  assert.equal(f.BUCKET.objects.size, 0);
+});
+
+test('image magic, MIME, size, format, and visibility validation reject invalid uploads', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const tradeId = added.body.trade.id;
+  for (const bad of [
+    {data: new TextEncoder().encode('<svg></svg>'), type: 'image/svg+xml'},
+    {data: new TextEncoder().encode('GIF89a'), type: 'image/gif'},
+    {data: new TextEncoder().encode('not an image'), type: 'image/png'},
+    {data: PNG, type: 'image/jpeg'}, {is_public: 'yes'},
+  ]) {
+    assert.equal((await f.upload('alice', tradeId, bad)).status, 400);
+  }
+  assert.equal((await f.upload('alice', tradeId, {data: new Uint8Array(0)})).status, 413);
+  assert.equal((await f.upload('alice', tradeId, {data: new Uint8Array(5 * 1024 * 1024 + 1)})).status, 413);
+  assert.equal(f.BUCKET.puts, 0);
+  const jpeg = await f.upload('alice', tradeId, {data: new Uint8Array([255, 216, 255, 224, 0, 0, 255, 217]), type: 'image/jpeg', name: 'chart.jpg'});
+  assert.equal(jpeg.status, 201);
+  const webp = await f.upload('alice', tradeId, {data: new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80]), type: 'image/webp', name: 'chart.webp'});
+  assert.equal(webp.status, 201);
+  const oversizedBody = await f.request('/api/images', {user: 'alice', rawBody: 'x'.repeat(5 * 1024 * 1024 + 65537), headers: {'content-type': 'multipart/form-data; boundary=test'}});
+  assert.equal(oversizedBody.status, 413);
+});
+
+test('concurrent uploads enforce four-image limit and delete losing private objects', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const uploads = await Promise.all(Array.from({length: 8}, (_, index) => f.upload('alice', added.body.trade.id, {name: `chart-${index}.png`})));
+  assert.equal(uploads.filter(result => result.status === 201).length, 4, JSON.stringify(uploads));
+  assert.equal(uploads.filter(result => result.status === 400).length, 4);
+  assert.equal(f.BUCKET.objects.size, 4);
+  const own = await f.request('/api/profile?handle=alice&month=2026-01', {user: 'alice'});
+  assert.equal(own.body.trades[0].images.length, 4);
+  assert.equal(own.body.profile.revision, 5);
+});
+
+test('deleting an owned trade removes image metadata and private bucket objects', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const uploaded = await f.upload('alice', added.body.trade.id, {is_public: 'true'});
+  const removed = await f.request('/api/trades/delete', {user: 'alice', payload: {trade_id: added.body.trade.id}});
+  assert.equal(removed.status, 200);
+  assert.equal(f.BUCKET.objects.size, 0);
+  assert.equal((await f.DB.prepare('SELECT COUNT(*) AS count FROM trade_images').first()).count, 0);
+  assert.equal((await f.image(uploaded.body.image.id)).status, 404);
+});
+
+test('an upload racing a trade deletion cleans its orphan and creates no metadata', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  f.BUCKET.afterPut = async () => {
+    const removed = await f.request('/api/trades/delete', {user: 'alice', payload: {trade_id: added.body.trade.id}});
+    assert.equal(removed.status, 200);
+  };
+  const uploaded = await f.upload('alice', added.body.trade.id);
+  assert.equal(uploaded.status, 404);
+  assert.equal(f.BUCKET.objects.size, 0);
+  assert.equal((await f.DB.prepare('SELECT COUNT(*) AS count FROM trade_images').first()).count, 0);
+});
+
+test('missing storage is reported clearly and failed bucket cleanup cannot expose deleted metadata', async t => {
+  const f = await fixture(t);
+  await f.profile('alice');
+  const added = await f.request('/api/trades', {user: 'alice', payload: f.trade()});
+  const uploaded = await f.upload('alice', added.body.trade.id, {is_public: 'true'});
+  // Explicit absent binding, because the fixture helper supplies its default.
+  const absent = await handleApi(new Request(`${ORIGIN}/api/images/${uploaded.body.image.id}`, {headers: {'oai-authenticated-user-id': 'alice'}}), {DB: f.DB});
+  assert.equal(absent.status, 503);
+  assert.match((await absent.json()).error, /storage is not configured/);
+  const form = new FormData(); form.set('trade_id', added.body.trade.id); form.set('file', new File([PNG], 'chart.png', {type: 'image/png'}));
+  const noBucketUpload = await handleApi(new Request(`${ORIGIN}/api/images`, {method: 'POST', headers: {origin: ORIGIN, 'oai-authenticated-user-id': 'alice'}, body: form}), {DB: f.DB});
+  assert.equal(noBucketUpload.status, 503);
+  f.BUCKET.failDelete = true;
+  t.mock.method(console, 'error', () => {});
+  const deleted = await f.request('/api/images/delete', {user: 'alice', payload: {image_id: uploaded.body.image.id}});
+  assert.equal(deleted.status, 200);
+  assert.equal(f.BUCKET.objects.size, 1);
+  assert.equal((await f.image(uploaded.body.image.id)).status, 404);
+});

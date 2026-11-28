@@ -1,0 +1,13 @@
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { build } from 'esbuild';
+const files = ['index.html','styles.css','app.js'];
+const assets={};
+for(const file of files) assets['/'+file]=await readFile(new URL('../public/'+file,import.meta.url),'utf8');
+const clientBuild=await build({entryPoints:['public/app.js'],bundle:true,write:false,format:'iife',platform:'browser',target:'es2022',minify:false,legalComments:'none'});
+assets['/app.js']=clientBuild.outputFiles[0].text;
+await writeFile(new URL('../worker/assets.generated.js',import.meta.url),`export const ASSETS=${JSON.stringify(assets)};\n`);
+await mkdir(new URL('../dist/server/',import.meta.url),{recursive:true});
+await mkdir(new URL('../dist/.openai/',import.meta.url),{recursive:true});
+await build({entryPoints:['worker/index.js'],outfile:'dist/server/index.js',bundle:true,format:'esm',platform:'browser',target:'es2022',minify:false,legalComments:'none'});
+await writeFile('dist/.openai/hosting.json',await readFile('.openai/hosting.json'));
+console.log('Built the HTML interface and hosted API into dist/server/index.js');
