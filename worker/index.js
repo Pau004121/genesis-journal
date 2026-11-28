@@ -38,7 +38,7 @@ export default {
       const path=url.pathname==='/'?'/index.html':url.pathname;
       const content=ASSETS[path];
       if(content===undefined)return new Response('Not found',{status:404});
-      const type=path.endsWith('.css')?'text/css':path.endsWith('.js')?'text/javascript':'text/html';
+      const type=path.endsWith('.css')?'text/css':path.endsWith('.js')?'text/javascript':path.endsWith('.txt')?'text/plain':'text/html';
       return new Response(request.method==='HEAD'?null:content,{headers:{'Content-Type':type+'; charset=utf-8','X-Content-Type-Options':'nosniff','Referrer-Policy':'same-origin','Cache-Control':'no-cache','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'self'; form-action 'self'"}});
     }catch(error){
       const expected=error instanceof TypeError||error instanceof RangeError||error instanceof SyntaxError||error.status===400;

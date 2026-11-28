@@ -6,6 +6,20 @@ const profile = {starting_balance: 10000, risk_percent: 1};
 const trade = (id, date, outcome, extra = {}) => ({id, date, time:'09:00', symbol:'EURUSD', side:'long',
   outcome, risk_percent:1, planned_rr:2, notes:'A setup', ...extra});
 
+test('entry metadata is independent of accounting anchors and full duration survives monthly projection',()=>{
+  const input=trade('known','2026-01-25','win',{opened_at:'2025-12-31T23:30',actual_pnl_input:10,
+    partial_closes:[{date:'2026-01-01',time:'00:30',tp_hit:1,pnl:5},{date:'2026-02-01',time:'00:30',tp_hit:2,pnl:5}]});
+  const plain=replayTrades(profile,[{...input,opened_at:null}]),known=replayTrades(profile,[input]);
+  assert.deepEqual(known.close_events,plain.close_events);assert.deepEqual(known.summary,plain.summary);
+  assert.equal(known.trades[0].entry_time,'2026-01-25T09:00:00');assert.equal(known.trades[0].duration_minutes,44700);
+  const january=projectTradesForEvents(known.trades,known.close_events.filter(event=>event.date.startsWith('2026-01')))[0];
+  assert.equal(january.duration_minutes,44700);assert.equal(january.opened_at,input.opened_at);
+  assert.equal(replayTrades(profile,[{...input,status:'partial',remaining_percent:50}]).trades[0].duration_minutes,null);
+  assert.equal(replayTrades(profile,[trade('legacy','2026-01-01','win')]).trades[0].duration_minutes,null);
+  for(const opened_at of ['2026-01-01T00:31','2026-02-30T00:00','2026-01-01T24:00',true])
+    assert.throws(()=>replayTrades(profile,[{...input,opened_at}]),/Opened at|calendar|date|Time|time/);
+});
+
 test('chronological replay compounds risk, returns ledger cents and retains raw inputs', () => {
   const r = replayTrades(profile, [trade('b','2026-02-02','loss'), trade('a','2026-02-01','win')]);
   assert.deepEqual(r.trades.map(t => [t.id,t.risk_amount,t.pnl,t.balance_before,t.balance_after]),

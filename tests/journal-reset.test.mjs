@@ -85,8 +85,11 @@ test('journal reset deletes only the authenticated owner history/images and pres
   const before=await f.detail('alice'),foreignBefore=await f.detail('bob');
   const ownKeys=(await f.DB.prepare('SELECT object_key FROM trade_images WHERE profile_id=?').bind(before.profile.id).all()).results.map(x=>x.object_key);
   const foreignKeys=(await f.DB.prepare('SELECT object_key FROM trade_images WHERE profile_id=?').bind(foreignBefore.profile.id).all()).results.map(x=>x.object_key);
-  const reset=await f.request('/api/journal/reset',{user:'alice',payload:{confirmation:'RESET',revision:before.profile.revision,
+  const forbidden=await f.request('/api/journal/reset',{user:'alice',payload:{confirmation:'RESET',revision:before.profile.revision,
     profile_id:foreignBefore.profile.id,owner_id:'reset-owner-bob'}});
+  assert.equal(forbidden.status,404);assert.deepEqual(await f.detail('alice'),before);assert.deepEqual(await f.detail('bob'),foreignBefore);
+  const reset=await f.request('/api/journal/reset',{user:'alice',payload:{confirmation:'RESET',revision:before.profile.revision,
+    profile_id:before.profile.id,owner_id:'reset-owner-bob'}});
   assert.equal(reset.status,200,JSON.stringify(reset.body));
   const after=await f.detail('alice'),foreignAfter=await f.detail('bob');
   for(const key of ['id','handle','display_name','bio','starting_balance','is_public'])assert.equal(after.profile[key],before.profile[key],key);

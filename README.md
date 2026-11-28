@@ -16,6 +16,18 @@ The app, API requests, and images stay on this address while the existing databa
 
 Trades and images are saved to a hosted database and private object storage. They are available on another device after signing in. Browser storage holds only display preferences. Existing local Python data is not published or imported automatically.
 
+## Accounts, patterns, and reports
+
+Use the account picker to keep separate demo, backtesting, and broker journals under one login. Each account has its own starting balance, trades, funding, screenshots, visibility, and public handle. Switching accounts changes the calendar, analytics, exports, and the destination for new entries. Existing journals remain intact as the first account; an account type is a journal label and does not connect to a broker.
+
+Optionally record the actual **Entry date and time** on a trade. Analytics compares recorded entry weekdays and hours and groups fully closed trades by holding duration. Historical entries without a known entry time remain excluded, with coverage shown. The calendar still realizes profit on each partial close's date. Holding duration uses the complete parent's final close, even if only one month's portion is selected. Entry clocks stay as entered; timezone and daylight-saving conversions are not inferred.
+
+Label screenshots **Before**, **TP hit**, **After**, or **Other**, add a caption, and place text markers on the chart. Editing labels and markers keeps the original image bytes. A screenshot's existing visibility controls its caption and annotations too, so check visibility before including personal details.
+
+Bookmark useful trades and find them with the journal's bookmark filter. Bookmarks are private, including on public profiles, and never change trade results.
+
+Download a **Monthly PDF report** for the selected account and month. The report contains monthly statistics, the realized-P&L calendar, trading-performance equity, and trade results. Deposits and withdrawals remain separate from trading P&L. Only include chart screenshots when you want them in the downloaded file. Reports are created in your browser without sending journal content to a third-party PDF service.
+
 ## Sign-in and account recovery
 
 Use the same username and password on another device. The browser's sign-in session expires after seven days. Sign out on shared computers.

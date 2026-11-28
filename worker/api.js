@@ -1,9 +1,12 @@
-import { replayTrades, summarizeTrades, roundMoney, moneyCents, MAX_CASH_RISK, normalizePartialCloses, partialCloseTotal, projectTradesForEvents, closeEventDrawdown, normalizeTradeStatus, normalizeSetupTags, normalizeReview, summarizeCashFlows } from './domain.js';
+import { replayTrades, summarizeTrades, roundMoney, moneyCents, MAX_CASH_RISK, normalizePartialCloses, partialCloseTotal, projectTradesForEvents, closeEventDrawdown, normalizeTradeStatus, normalizeSetupTags, normalizeReview, summarizeCashFlows, normalizeOpenedAt } from './domain.js';
 import { handleCashFlows } from './cash-flows.js';
 import { inspectTradeCsv, parseTradeCsv } from './csv-import.js';
 import { handleAuth, resolveIdentity } from './auth.js';
 import { isAllowedOrigin } from './origin.js';
 import { buildAnalytics } from './analytics.js';
+import { ownedAccount, ownedAccounts } from './account-scope.js';
+import { normalizeImageMetadata } from './image-metadata.js';
+import { buildBehavioralAnalytics } from './behavioral-analytics.js';
 
 const MAX_BODY = 1024 * 1024;
 const MAX_TRADES = 5000;
@@ -78,7 +81,10 @@ function validateProfile(payload, current) {
   }
   const slug = handle(values.handle);
   if (slug === 'demo') throw new ApiError(400, 'The handle demo is reserved for the sample journal. Choose another handle.');
+  const accountType = values.account_type ?? 'demo';
+  if (!['demo', 'backtest', 'broker'].includes(accountType)) throw new ApiError(400, 'Account type must be demo, backtest, or broker');
   return {
+    account_type: accountType,
     handle: slug, display_name: text(values.display_name, 'Display name', 60, true),
     bio: text(values.bio === undefined ? '' : values.bio, 'Bio', 500),
     starting_balance: roundMoney(number(values.starting_balance === undefined ? 25000 : values.starting_balance, 'Starting balance', 100, 100000000)),
@@ -187,7 +193,12 @@ function validateTrade(payload, profile, current, currentPnl) {
     if (target && /[\u0000-\u001f\u007f]/.test(target)) throw new ApiError(400, 'Fib target must be a single line of up to 80 characters');
     target ||= null;
   }
+  let openedAt;
+  try { openedAt = normalizeOpenedAt(Object.hasOwn(payload, 'opened_at') ? payload.opened_at : current?.opened_at); }
+  catch (error) { throw new ApiError(400, error.message); }
+  if (Object.hasOwn(payload, 'bookmarked') && typeof payload.bookmarked !== 'boolean') throw new ApiError(400, 'Bookmarked must be true or false');
   return {
+    opened_at: openedAt, bookmarked: Object.hasOwn(payload, 'bookmarked') ? Number(payload.bookmarked) : Number(Boolean(current?.bookmarked)),
     date: day(values.date), time: clock, session, symbol, side: values.side,
     ...state, has_realized_pnl: hasRealized ? 1 : 0, setup_tags_json: JSON.stringify(tags), review_json: review ? JSON.stringify(review) : null,
     planned_rr: plannedRR, actual_pnl_input: actualPnl, actual_planned_rr_input: actualRR,
@@ -243,14 +254,14 @@ function statement(db, sql, ...args) { return db.prepare(sql).bind(...args); }
 function insertTrade(db, trade, profileId, token = null) {
   const columns = ['id', 'profile_id', 'date', 'time', 'session', 'symbol', 'side', 'planned_rr', 'risk_percent', 'risk_amount_input',
     'actual_pnl_input', 'actual_planned_rr_input', 'tp_hit', 'fib_target', 'partial_closes_json', 'status', 'remaining_percent',
-    'has_realized_pnl', 'setup_tags_json', 'review_json', 'import_key', 'outcome', 'notes', 'created_at', 'updated_at'];
+    'has_realized_pnl', 'setup_tags_json', 'review_json', 'import_key', 'opened_at', 'bookmarked', 'outcome', 'notes', 'created_at', 'updated_at'];
   const values = columns.map(column => column === 'profile_id' ? profileId : trade[column] ?? null);
   const guard = token ? 'EXISTS (SELECT 1 FROM profiles WHERE id = ? AND mutation_token = ?) AND NOT EXISTS (SELECT 1 FROM trades WHERE profile_id = ? AND import_key = ?)'
     : 'changes() = 1';
   return statement(db, `INSERT INTO trades (${columns.join(',')}) SELECT ${columns.map(() => '?').join(',')} WHERE ${guard}`,
     ...values, ...(token ? [profileId, token, profileId, trade.import_key] : []));
 }
-async function owned(db, userId) { return first(db, 'SELECT * FROM profiles WHERE owner_id = ?', userId); }
+const owned = ownedAccount;
 async function rawTrades(db, profileId) {
   return all(db, 'SELECT * FROM trades WHERE profile_id = ? ORDER BY date, time, id', profileId);
 }
@@ -260,7 +271,7 @@ async function rawCashFlows(db, profileId) {
 
 function profileView(profile, replay) {
   return {
-    id: profile.id, handle: profile.handle, display_name: profile.display_name, bio: profile.bio,
+    id: profile.id, handle: profile.handle, display_name: profile.display_name, bio: profile.bio, account_type: profile.account_type ?? 'demo',
     starting_balance: profile.starting_balance, initial_balance: profile.starting_balance,
     risk_percent: profile.risk_percent, is_public: Boolean(profile.is_public),
     revision: profile.revision, created_at: profile.created_at, updated_at: profile.updated_at,
@@ -277,13 +288,15 @@ function profileView(profile, replay) {
 
 function tradeView(trade, isOwner) {
   const {profile_id, owner_id, import_key, mutation_token, review_json, setup_tags_json, risk_outcome, ...result} = trade;
-  if (!isOwner) { delete result.notes; delete result.review; }
+  if (!isOwner) { delete result.notes; delete result.review; delete result.bookmarked; }
   return result;
 }
 
 function imageView(image) {
+  const metadata = normalizeImageMetadata({}, image);
   return {id: image.id, url: `/api/images/${image.id}`, name: image.name,
-    content_type: image.content_type, byte_size: image.byte_size, is_public: Boolean(image.is_public)};
+    content_type: image.content_type, byte_size: image.byte_size, is_public: Boolean(image.is_public),
+    stage: metadata.stage, caption: metadata.caption, annotations: metadata.annotations};
 }
 
 async function deleteObjects(bucket, keys) {
@@ -334,7 +347,7 @@ async function uploadImage(request, db, bucket, userId, env) {
   if (!file || typeof file.arrayBuffer !== 'function' || form.getAll('file').length !== 1) throw new ApiError(400, 'Choose one JPEG, PNG, or WebP image');
   if (!['true', 'false'].includes(visible)) throw new ApiError(400, 'Image visibility must be true or false');
   if (!file.size || file.size > MAX_IMAGE) throw new ApiError(413, 'Each image must be larger than zero and no larger than 5 MB');
-  const profile = await owned(db, userId);
+  const profile = await owned(db, userId, form.has('profile_id') ? {profile_id: form.get('profile_id')} : {});
   const trade = profile ? await first(db, 'SELECT id FROM trades WHERE id = ? AND profile_id = ?', tradeId, profile.id) : null;
   if (!trade) throw new ApiError(404, 'Trade not found in your journal');
   const count = await first(db, 'SELECT COUNT(*) AS count FROM trade_images WHERE trade_id = ?', tradeId);
@@ -371,7 +384,7 @@ async function uploadImage(request, db, bucket, userId, env) {
     throw new ApiError(exists ? 400 : 404, exists ? 'Each trade can have up to 4 images' : 'Trade not found in your journal');
   }
   const image = {id, name, content_type: actualType, byte_size: data.length, is_public: visible === 'true'};
-  return json({image: imageView(image), revision: (await owned(db, userId)).revision}, 201);
+  return json({image: imageView(image), revision: (await owned(db, userId, {profile_id: profile.id})).revision}, 201);
 }
 
 async function deleteImage(db, bucket, userId, payload) {
@@ -379,15 +392,65 @@ async function deleteImage(db, bucket, userId, payload) {
   const image = await first(db, `SELECT i.* FROM trade_images i JOIN profiles p ON p.id = i.profile_id
     WHERE i.id = ? AND p.owner_id = ?`, payload.image_id, userId);
   if (!image) throw new ApiError(404, 'Image not found');
+  const profile = await owned(db, userId, Object.hasOwn(payload, 'profile_id') ? payload : {profile_id: image.profile_id});
+  if (profile.id !== image.profile_id) throw new ApiError(404, 'Image not found');
+  const expected = revision(payload); ensureRevision(profile, expected);
   if (!bucket) throw new ApiError(503, 'Image storage is not configured');
   const stamp = new Date().toISOString();
   const results = await db.batch([
-    statement(db, 'DELETE FROM trade_images WHERE id = ? AND profile_id = ?', image.id, image.profile_id),
-    statement(db, 'UPDATE profiles SET revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ? AND changes() = 1', stamp, image.profile_id, userId),
+    statement(db, 'UPDATE profiles SET revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ? AND revision = ?', stamp, image.profile_id, userId, profile.revision),
+    statement(db, 'DELETE FROM trade_images WHERE id = ? AND profile_id = ? AND changes() = 1', image.id, image.profile_id),
   ]);
-  if (results[0].meta.changes !== 1) throw new ApiError(404, 'Image not found');
+  if (results[0].meta.changes !== 1) throw new ApiError(409, 'This journal changed. Refresh before removing the image.');
+  if (results[1].meta.changes !== 1) throw new ApiError(404, 'Image not found');
   await deleteObjects(bucket, [image.object_key]);
-  return json({deleted: true, image_id: image.id, revision: (await owned(db, userId)).revision});
+  return json({deleted: true, image_id: image.id, revision: profile.revision + 1});
+}
+
+async function updateImage(db, userId, payload) {
+  const expected = revision(payload);
+  if (expected === null) throw new ApiError(400, 'The current journal revision is required to edit an image');
+  if (typeof payload.image_id !== 'string' || !payload.image_id || payload.image_id.length > 100) throw new ApiError(400, 'Choose an image to edit');
+  const image = await first(db, `SELECT i.* FROM trade_images i JOIN profiles p ON p.id = i.profile_id
+    WHERE i.id = ? AND p.owner_id = ?`, payload.image_id, userId);
+  if (!image) throw new ApiError(404, 'Image not found');
+  const profile = await owned(db, userId, Object.hasOwn(payload, 'profile_id') ? payload : {profile_id: image.profile_id});
+  if (profile.id !== image.profile_id) throw new ApiError(404, 'Image not found');
+  ensureRevision(profile, expected);
+  let metadata;
+  try { metadata = normalizeImageMetadata(payload, image); } catch (error) { throw new ApiError(400, error.message); }
+  let isPublic = image.is_public;
+  if (Object.hasOwn(payload, 'is_public')) {
+    if (typeof payload.is_public !== 'boolean') throw new ApiError(400, 'Image visibility must be true or false');
+    isPublic = Number(payload.is_public);
+  }
+  const stamp = new Date().toISOString();
+  const results = await db.batch([
+    statement(db, 'UPDATE profiles SET revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ? AND revision = ?', stamp, profile.id, userId, expected),
+    statement(db, `UPDATE trade_images SET stage = ?, caption = ?, annotations_json = ?, is_public = ?
+      WHERE id = ? AND profile_id = ? AND changes() = 1`, metadata.stage, metadata.caption, metadata.annotations_json, isPublic, image.id, profile.id),
+  ]);
+  if (results[0].meta.changes !== 1 || results[1].meta.changes !== 1) throw new ApiError(409, 'This journal changed. Refresh before editing the image.');
+  return json({image: imageView({...image,...metadata,is_public:isPublic}), revision: expected + 1});
+}
+
+async function bookmarkTrade(db, userId, payload) {
+  const profile = await owned(db, userId, payload);
+  if (!profile) throw new ApiError(400, 'Create your profile before bookmarking a trade');
+  const expected = revision(payload);
+  if (expected === null) throw new ApiError(400, 'The current journal revision is required to bookmark a trade');
+  ensureRevision(profile, expected);
+  if (typeof payload.bookmarked !== 'boolean') throw new ApiError(400, 'Bookmarked must be true or false');
+  const trade = typeof payload.trade_id === 'string' ? await first(db, 'SELECT * FROM trades WHERE id = ? AND profile_id = ?', payload.trade_id, profile.id) : null;
+  if (!trade) throw new ApiError(404, 'Trade not found in your journal');
+  const stamp = new Date().toISOString();
+  const results = await db.batch([
+    statement(db, 'UPDATE profiles SET revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ? AND revision = ?', stamp, profile.id, userId, expected),
+    statement(db, 'UPDATE trades SET bookmarked = ?, updated_at = ? WHERE id = ? AND profile_id = ? AND changes() = 1', Number(payload.bookmarked), stamp, trade.id, profile.id),
+  ]);
+  if (results[0].meta.changes !== 1 || results[1].meta.changes !== 1) throw new ApiError(409, 'This journal changed. Refresh before bookmarking.');
+  const replay = replayTrades(profile, await rawTrades(db, profile.id), await rawCashFlows(db, profile.id));
+  return json({trade:tradeView(replay.trades.find(row => row.id === trade.id),true),revision:expected+1,profile_id:profile.id});
 }
 
 function assertSettlement(replay) {
@@ -469,6 +532,7 @@ async function detail(db, profile, selectedMonth, isOwner) {
     performance_balance:selectedEvents.at(-1)?.performance_after ?? opening};
   if (replay.cash_flow_summary.count) summary.return_pct = null;
   const analytics = buildAnalytics(selected, opening, selectedEvents);
+  analytics.behavioral = buildBehavioralAnalytics(selected, selectedEvents);
   if (replay.cash_flow_summary.count) for (const dimension of ['sessions', 'instruments', 'setups'])
     for (const group of analytics[dimension]) group.return_pct = null;
   return {
@@ -487,42 +551,48 @@ async function detail(db, profile, selectedMonth, isOwner) {
   };
 }
 
-async function saveProfile(db, userId, payload) {
+async function saveProfile(db, userId, payload, createAccount = false) {
+  if (createAccount && Object.hasOwn(payload, 'profile_id')) throw new ApiError(400, 'Create a new account without an existing profile_id');
   const expected = revision(payload);
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    const current = await owned(db, userId);
+    const current = createAccount ? null : await owned(db, userId, payload);
     if (current) ensureRevision(current, expected);
-    const values = validateProfile(payload, current);
+    const values = validateProfile(createAccount && payload.is_public === undefined ? {...payload,is_public:false} : payload, current);
     const taken = await first(db, 'SELECT id FROM profiles WHERE handle = ?', values.handle);
     if (taken && taken.id !== current?.id) throw new ApiError(409, 'This handle is already in use');
     const stamp = new Date().toISOString();
     if (!current) {
       const id = crypto.randomUUID();
       try {
-        await statement(db, `INSERT INTO profiles
-          (id, owner_id, handle, display_name, bio, starting_balance, risk_percent, is_public, revision, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        const result = await statement(db, `INSERT INTO profiles
+          (id, owner_id, handle, display_name, bio, starting_balance, risk_percent, is_public, account_type, revision, created_at, updated_at)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+          WHERE (SELECT COUNT(*) FROM profiles WHERE owner_id = ?) < ?`,
         id, userId, values.handle, values.display_name, values.bio, values.starting_balance, values.risk_percent,
-        values.is_public, stamp, stamp).run();
+        values.is_public, values.account_type, stamp, stamp, userId, createAccount ? 10 : 1).run();
+        if (!result.meta.changes) {
+          if (!createAccount) continue;
+          throw new ApiError(400, 'You can create up to 10 accounts');
+        }
       } catch (error) {
         if (/UNIQUE|constraint/i.test(error.message)) {
-          if (await owned(db, userId)) continue;
+          if (!createAccount && await owned(db, userId)) continue;
           throw new ApiError(409, 'This handle is already in use');
         }
         throw error;
       }
-      const created = await owned(db, userId);
+      const created = await owned(db, userId, {profile_id:id});
       const replay = replayTrades(created, []);
       return json({profile: profileView(created, replay), revision: created.revision}, 201);
     }
     const replay = calculate({...current, ...values}, await rawTrades(db, current.id), await rawCashFlows(db, current.id));
     assertSettlement(replay);
     const result = await statement(db, `UPDATE profiles SET handle = ?, display_name = ?, bio = ?, starting_balance = ?,
-      risk_percent = ?, is_public = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ? AND revision = ?`,
+      risk_percent = ?, is_public = ?, account_type = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND owner_id = ? AND revision = ?`,
     values.handle, values.display_name, values.bio, values.starting_balance, values.risk_percent,
-    values.is_public, stamp, current.id, userId, current.revision).run();
+    values.is_public, values.account_type, stamp, current.id, userId, current.revision).run();
     if (result.meta.changes === 1) {
-      const saved = await owned(db, userId);
+      const saved = await owned(db, userId, {profile_id:current.id});
       const savedReplay = replayTrades(saved, await rawTrades(db, saved.id), await rawCashFlows(db, saved.id));
       return json({profile: profileView(saved, savedReplay), revision: saved.revision});
     }
@@ -538,7 +608,7 @@ async function changeTrade(db, userId, payload, operation, bucket) {
     throw new ApiError(400, 'Choose a trade to change');
   }
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    const profile = await owned(db, userId);
+    const profile = await owned(db, userId, payload);
     if (!profile) throw new ApiError(400, 'Create your profile before recording a trade');
     ensureRevision(profile, expected);
     const rows = await rawTrades(db, profile.id);
@@ -567,11 +637,11 @@ async function changeTrade(db, userId, payload, operation, bucket) {
       change = statement(db, `UPDATE trades SET date = ?, time = ?, session = ?, symbol = ?, side = ?, planned_rr = ?,
         risk_percent = ?, risk_amount_input = ?, actual_pnl_input = ?, actual_planned_rr_input = ?,
         tp_hit = ?, fib_target = ?, partial_closes_json = ?, status = ?, remaining_percent = ?, has_realized_pnl = ?,
-        setup_tags_json = ?, review_json = ?, outcome = ?, notes = ?, updated_at = ?
+        setup_tags_json = ?, review_json = ?, opened_at = ?, bookmarked = ?, outcome = ?, notes = ?, updated_at = ?
         WHERE id = ? AND profile_id = ? AND changes() = 1`,
       trade.date, trade.time, trade.session, trade.symbol, trade.side, trade.planned_rr, trade.risk_percent, trade.risk_amount_input,
       trade.actual_pnl_input, trade.actual_planned_rr_input, trade.tp_hit, trade.fib_target, trade.partial_closes_json,
-      trade.status, trade.remaining_percent, trade.has_realized_pnl, trade.setup_tags_json, trade.review_json,
+      trade.status, trade.remaining_percent, trade.has_realized_pnl, trade.setup_tags_json, trade.review_json, trade.opened_at, trade.bookmarked,
       trade.outcome, trade.notes, stamp, trade.id, profile.id);
     } else {
       change = statement(db, 'DELETE FROM trades WHERE id = ? AND profile_id = ? AND changes() = 1', trade.id, profile.id);
@@ -580,7 +650,7 @@ async function changeTrade(db, userId, payload, operation, bucket) {
     const results = await db.batch([lock, change]);
     if (results[0].meta.changes === 1 && results[1].meta.changes === 1) {
       if (operation === 'delete') await deleteObjects(bucket, imageKeys);
-      const saved = await owned(db, userId);
+      const saved = await owned(db, userId, {profile_id:profile.id});
       const savedReplay = replayTrades(saved, await rawTrades(db, profile.id), await rawCashFlows(db, profile.id));
       const derived = operation === 'delete' ? replayTrades(profile, rows, flows).trades.find(item => item.id === trade.id)
         : savedReplay.trades.find(item => item.id === trade.id) ?? replay.trades.find(item => item.id === trade.id);
@@ -604,7 +674,7 @@ async function hashText(value) {
 }
 
 async function prepareImport(db, userId, payload) {
-  const profile = await owned(db, userId);
+  const profile = await owned(db, userId, payload);
   if (!profile) throw new ApiError(400, 'Create your profile before importing trades');
   if (typeof payload.csv !== 'string') throw new ApiError(400, 'Choose a CSV file to import');
   if (new TextEncoder().encode(payload.csv).length > 512 * 1024) throw new ApiError(413, 'CSV must be no larger than 512 KB');
@@ -669,7 +739,7 @@ async function resetJournal(db, bucket, userId, payload) {
   if (payload.confirmation !== 'RESET') throw new ApiError(400, 'Type RESET to confirm clearing your saved journal');
   const expected = revision(payload);
   if (expected === null) throw new ApiError(400, 'The current journal revision is required to reset saved trades');
-  const profile = await owned(db, userId);
+  const profile = await owned(db, userId, payload);
   if (!profile) throw new ApiError(400, 'Create your profile before resetting a journal');
   ensureRevision(profile, expected);
   const count = await first(db, 'SELECT COUNT(*) AS count FROM trades WHERE profile_id = ?', profile.id);
@@ -684,7 +754,7 @@ async function resetJournal(db, bucket, userId, payload) {
   ]);
   if (results[0].meta.changes !== 1) throw new ApiError(409, 'This journal changed. Refresh before clearing saved trades.');
   await deleteObjects(bucket, keys);
-  const saved = await owned(db, userId);
+  const saved = await owned(db, userId, {profile_id:profile.id});
   const replay = replayTrades(saved, await rawTrades(db, saved.id), await rawCashFlows(db, saved.id));
   return json({profile: profileView(saved, replay), revision: saved.revision, deleted_trades: count.count, deleted_images: keys.length, deleted_cash_flows: cashCount.count});
 }
@@ -712,9 +782,16 @@ export async function handleApi(request, env) {
       const imagePath = /^\/api\/images\/([A-Za-z0-9-]{1,100})$/.exec(url.pathname);
       if (imagePath) return await readImage(db, env.BUCKET, userId, imagePath[1]);
       if (url.pathname === '/api/session') {
-        const profile = userId ? await owned(db, userId) : null;
-        return json({user: currentIdentity?.user ?? null,
-          profile: profile ? profileView(profile, replayTrades(profile, await rawTrades(db, profile.id), await rawCashFlows(db,profile.id))) : null});
+        const rows = userId ? await ownedAccounts(db, userId) : [];
+        const accounts = [];
+        for (const profile of rows) accounts.push(profileView(profile,replayTrades(profile,await rawTrades(db,profile.id),await rawCashFlows(db,profile.id))));
+        return json({user:currentIdentity?.user ?? null,profile:accounts[0] ?? null,accounts});
+      }
+      if (url.pathname === '/api/accounts') {
+        if (!userId) throw new ApiError(401, 'Sign in to view your accounts');
+        const accounts = [];
+        for (const profile of await ownedAccounts(db,userId)) accounts.push(profileView(profile,replayTrades(profile,await rawTrades(db,profile.id),await rawCashFlows(db,profile.id))));
+        return json({accounts});
       }
       if (url.pathname === '/api/profiles') {
         const rows = await all(db, 'SELECT * FROM profiles WHERE is_public = 1 ORDER BY updated_at DESC, id LIMIT 100');
@@ -735,7 +812,7 @@ export async function handleApi(request, env) {
           'planned_rr', 'outcome', 'pnl', 'r_multiple', 'balance_before', 'balance_after', 'entry_price',
           'exit_price', 'stop_loss', 'take_profit', 'quantity', 'actual_pnl_input', 'actual_planned_rr_input',
           'tp_hit', 'fib_target', 'partial_closes', 'tp_hits', 'period_pnl', 'lifetime_pnl', 'parent_date', 'parent_time',
-          'first_close_time', 'last_close_time', 'close_count', 'status', 'remaining_percent', 'has_realized_pnl', 'setup_tags',
+          'first_close_time', 'last_close_time', 'close_count', 'status', 'remaining_percent', 'has_realized_pnl', 'setup_tags', 'opened_at', 'duration_minutes',
           ...(isOwner ? ['notes', 'review'] : [])];
         const trades = result.period_trades;
         const lines = [fields.join(','), ...trades.map(trade => fields.map(field => csvValue(
@@ -749,7 +826,7 @@ export async function handleApi(request, env) {
       throw new ApiError(404, 'API endpoint not found');
     }
     if (request.method !== 'POST') throw new ApiError(405, 'Method not allowed');
-    if (!['/api/profile', '/api/trades', '/api/trades/update', '/api/trades/delete', '/api/images', '/api/images/delete', '/api/journal/reset',
+    if (!['/api/profile', '/api/accounts', '/api/trades', '/api/trades/update', '/api/trades/delete', '/api/trades/bookmark', '/api/images', '/api/images/delete', '/api/images/update', '/api/journal/reset',
       '/api/cash-flows', '/api/cash-flows/update', '/api/cash-flows/delete', '/api/trades/import/preview', '/api/trades/import'].includes(url.pathname)) {
       throw new ApiError(404, 'API endpoint not found');
     }
@@ -760,10 +837,13 @@ export async function handleApi(request, env) {
     if (url.pathname === '/api/trades/import/preview' || url.pathname === '/api/trades/import') return await importTrades(db, userId, payload, url.pathname.endsWith('/preview'));
     if (url.pathname === '/api/journal/reset') return await resetJournal(db, env.BUCKET, userId, payload);
     if (url.pathname === '/api/images/delete') return await deleteImage(db, env.BUCKET, userId, payload);
+    if (url.pathname === '/api/images/update') return await updateImage(db, userId, payload);
+    if (url.pathname === '/api/trades/bookmark') return await bookmarkTrade(db, userId, payload);
+    if (url.pathname === '/api/accounts') return await saveProfile(db,userId,payload,true);
     if (url.pathname === '/api/profile') return await saveProfile(db, userId, payload);
     return await changeTrade(db, userId, payload, ({'/api/trades': 'add', '/api/trades/update': 'update', '/api/trades/delete': 'delete'})[url.pathname], env.BUCKET);
   } catch (error) {
-    if (error instanceof ApiError) return json({error: error.message}, error.status);
+    if (error instanceof ApiError || error.status === 404) return json({error: error.message}, error.status);
     if (/UNIQUE constraint failed: profiles.handle/i.test(error.message)) return json({error: 'This handle is already in use'}, 409);
     console.error('Journal API error', error.message);
     return json({error: 'The journal could not be loaded or saved. Please try again.'}, 500);

@@ -274,6 +274,14 @@ function parentStamp(trade) {
   return trade.date !== undefined ? stamp({date: trade.date, time: trade.time}) : stamp(trade);
 }
 
+export function normalizeOpenedAt(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value))
+    throw new Error('Opened at must use YYYY-MM-DDTHH:MM, or be null when unknown.');
+  closeDate(value.slice(0, 10)); closeTime(value.slice(11));
+  return value;
+}
+
 const parentTie = (a, b) => String(a.input.created_at || '').localeCompare(String(b.input.created_at || '')) || a.id.localeCompare(b.id);
 
 export function replayTrades(profile, trades = [], cashFlows = []) {
@@ -320,7 +328,10 @@ export function replayTrades(profile, trades = [], cashFlows = []) {
     }
     for (const total of monthTotals.values()) boundedCents(total, 'Period P&L');
     if (!groups.size && realized) groups.set(anchor, {clock: anchor, indices: [], rows: [], pnl: actualPnl});
-    return {id, input, anchor, closes, actual, cashRisk: realized && cashRisk, realized, ...state,
+    const openedAt = normalizeOpenedAt(input.opened_at);
+    const firstClose = [...groups.keys()].sort()[0];
+    if (openedAt && firstClose && `${openedAt}:00` > firstClose) throw new Error('Opened at cannot be after the first realized close.');
+    return {id, input, anchor, closes, openedAt, actual, cashRisk: realized && cashRisk, realized, ...state,
       setupTags: normalizeSetupTags(input.setup_tags_json ?? input.setup_tags), review: normalizeReview(input.review_json ?? input.review),
       riskPercent, rr, outcome, fixedRisk, actualPnl,
       fallback, groups: [...groups.values()], events: [], risk: null, pnl: 0n};
@@ -390,6 +401,9 @@ export function replayTrades(profile, trades = [], cashFlows = []) {
     return {...inputs, id: parent.id, source: parent.input.import_key ? 'csv' : parent.input.source || 'manual',
       status: parent.status, remaining_percent: parent.remaining_percent, has_realized_pnl: parent.realized,
       setup_tags: parent.setupTags, review: parent.review, realized_outcome: realizedOutcome,
+      opened_at: parent.openedAt, bookmarked: parent.input.bookmarked === true || parent.input.bookmarked === 1,
+      duration_minutes: parent.status === 'closed' && parent.openedAt && last
+        ? (Date.parse(`${last.exit_time}Z`) - Date.parse(`${parent.openedAt}:00Z`)) / 60000 : null,
       risk_outcome: parent.actual || !parent.realized ? null : parent.outcome,
       outcome: parent.status === 'closed' ? realizedOutcome : null,
       side: first?.side ?? parent.input.side ?? 'long', date: parent.anchor.slice(0, 10), time: parent.anchor.slice(11, 16),

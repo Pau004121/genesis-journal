@@ -1,5 +1,6 @@
 import { replayTrades, summarizeTrades, roundMoney, projectTradesForEvents, closeEventDrawdown } from './domain.js';
 import { buildAnalytics } from './analytics.js';
+import { buildBehavioralAnalytics } from './behavioral-analytics.js';
 
 // This public sample is generated from a fixed seed. It contains no user data.
 function randomGenerator(seed) {
@@ -45,7 +46,12 @@ function sampleInputs() {
       }
     }
   }
-  return trades;
+  // Entry clocks are explicitly synthetic, like the rest of this sample journal.
+  // No random draws are added, so every previously published result stays fixed.
+  const durations = [10, 35, 90, 300, 1500, 4800, 12000];
+  return trades.map((trade, index) => ({...trade, opened_at: new Date(
+    Date.parse(`${trade.date}T${trade.time}:00Z`) - durations[index % durations.length] * 60000
+  ).toISOString().slice(0, 16)}));
 }
 
 const LEDGER = replayTrades(PROFILE, sampleInputs());
@@ -77,7 +83,7 @@ export function getDemoDetail(month = '2026-11') {
     days.set(trade.date, day);
   }
   const visibleTrade = trade => {
-    const { risk_outcome, ...result } = trade;
+    const { risk_outcome, bookmarked, ...result } = trade;
     return { ...result, images: [] };
   };
   const funding = { ...LEDGER.cash_flow_summary };
@@ -91,7 +97,7 @@ export function getDemoDetail(month = '2026-11') {
     trades: LEDGER.trades.map(visibleTrade), period_trades: selected.map(visibleTrade),
     open_trades: [], cash_flows: [], cash_flow_summary: funding, period_cash_flow_summary: { ...funding },
     close_events: events.map(event => ({ ...event })), cash_events: events.map(event => ({ ...event })),
-    analytics: buildAnalytics(selected, opening, selectedEvents),
+    analytics: {...buildAnalytics(selected, opening, selectedEvents), behavioral: buildBehavioralAnalytics(selected)},
     daily: [...days.values()], equity, performance_equity: equity.map(point => ({ ...point })),
     months: [...new Set([...LEDGER.trades.map(trade => trade.date.slice(0, 7)), month])].sort(),
     selected_month: month, config: {}, is_owner: false,

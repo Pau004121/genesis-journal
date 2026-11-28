@@ -107,7 +107,9 @@ test('import preview is read-only; commit is atomic, dated, deduplicated and sco
   const preview=await f.request('/api/trades/import/preview',{user:'alice',payload:{csv:CSV}});assert.equal(preview.status,200,JSON.stringify(preview.body));
   assert.equal(preview.body.importable_count,2);assert.equal(preview.body.net_total,6.35);assert.equal(preview.body.can_import,true);assert.equal(preview.body.revision,before.profile.revision);
   assert.deepEqual(await f.detail('alice'),before);
-  const commit=await f.request('/api/trades/import',{user:'alice',payload:{csv:CSV,confirmation:'IMPORT',revision:preview.body.revision,profile_id:bob.profile.id,owner_id:'feature-owner-bob'}});
+  const forbidden=await f.request('/api/trades/import',{user:'alice',payload:{csv:CSV,confirmation:'IMPORT',revision:preview.body.revision,profile_id:bob.profile.id,owner_id:'feature-owner-bob'}});
+  assert.equal(forbidden.status,404);assert.deepEqual(await f.detail('alice'),before);assert.deepEqual(await f.detail('bob'),bob);
+  const commit=await f.request('/api/trades/import',{user:'alice',payload:{csv:CSV,confirmation:'IMPORT',revision:preview.body.revision,profile_id:before.profile.id,owner_id:'feature-owner-bob'}});
   assert.ok([200,201].includes(commit.status),JSON.stringify(commit.body));assert.equal(commit.body.imported,2);
   const nov=await f.detail('alice'),dec=await f.detail('alice','2026-12');assert.equal(nov.trades.length,2);assert.equal(nov.profile.balance,106.35);assert.equal(nov.summary.net_profit,3.15);assert.equal(dec.summary.net_profit,3.2);
   assert.deepEqual(await f.detail('bob'),bob);assert.doesNotMatch(JSON.stringify(nov),/import_key_seed|import_lines|"import_key"/);

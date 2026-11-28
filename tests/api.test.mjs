@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { D1Database } from '../scripts/sqlite-d1.mjs';
 import { handleApi } from '../worker/api.js';
+import { replayTrades } from '../worker/domain.js';
 
 const ORIGIN = 'https://journal.example';
 const migrationFiles = (await readdir(new URL('../drizzle/', import.meta.url))).filter(name => name.endsWith('.sql')).sort();
@@ -81,11 +82,12 @@ async function fixture(t) {
     actual_pnl: 5.40, notes: 'Private actual-result note', ...changes});
   const partial = (changes = {}) => ({date: '2026-01-10', time: '12:00', symbol: 'EURUSD', side: 'long',
     partial_closes: [{tp_hit: 1, pnl: 5.40}, {tp_hit: 2, pnl: 3.20}], notes: 'Private partial-result note', ...changes});
-  async function upload(user, tradeId, {data = PNG, type = 'image/png', name = 'chart.png', is_public, headers, env} = {}) {
+  async function upload(user, tradeId, {data = PNG, type = 'image/png', name = 'chart.png', is_public, profile_id, headers, env} = {}) {
     const form = new FormData();
     form.set('trade_id', tradeId);
     form.set('file', new File([data], name, {type}));
     if (is_public !== undefined) form.set('is_public', is_public);
+    if (profile_id !== undefined) form.set('profile_id', profile_id);
     return request('/api/images', {user, form, headers, env});
   }
   async function image(id, user, bucket = BUCKET) {
@@ -97,7 +99,7 @@ async function fixture(t) {
 test('profiles use password sessions, expose no user IDs/email, and require sign-in to write', async t => {
   const f = await fixture(t);
   const anon = await f.request('/api/session');
-  assert.deepEqual(anon.body, {user: null, profile: null});
+  assert.deepEqual(anon.body, {user: null, profile: null, accounts: []});
   assert.equal((await f.request('/api/profile', {payload: {owner_id: 'alice'}})).status, 401);
   const emailOnly = await f.request('/api/session', {headers: {'oai-authenticated-user-email': 'alice@example.test'}});
   assert.equal(emailOnly.body.user, null);
@@ -1068,4 +1070,215 @@ test('missing storage is reported clearly and failed bucket cleanup cannot expos
   assert.equal(deleted.status, 200);
   assert.equal(f.BUCKET.objects.size, 1);
   assert.equal((await f.image(uploaded.body.image.id)).status, 404);
+});
+
+test('multiple owned accounts have independent balances, privacy, types and a deterministic legacy default', async t => {
+  const f = await fixture(t);
+  const first = await f.profile('alice');
+  await f.DB.prepare('UPDATE profiles SET created_at = ? WHERE id = ?').bind('2020-01-01T00:00:00Z',first.id).run();
+  const second = await f.request('/api/accounts',{user:'alice',payload:{display_name:'Broker journal',handle:'alice-broker',starting_balance:100,account_type:'broker'}});
+  assert.equal(second.status,201,JSON.stringify(second.body));
+  const account = second.body.profile;
+  assert.equal(account.is_public,false); assert.equal(account.account_type,'broker');
+  const added = await f.request('/api/trades',{user:'alice',payload:f.actual({profile_id:account.id,actual_pnl:5.4})});
+  assert.equal(added.status,201); assert.equal(added.body.profile.id,account.id); assert.equal(added.body.profile.balance,105.4);
+  const legacy = await f.request('/api/trades',{user:'alice',payload:f.actual({actual_pnl:-10})});
+  assert.equal(legacy.body.profile.id,first.id); assert.equal(legacy.body.profile.balance,9990);
+  const edited = await f.request('/api/profile',{user:'alice',payload:{profile_id:account.id,display_name:'Private broker',starting_balance:200,revision:1}});
+  assert.equal(edited.status,200); assert.equal(edited.body.profile.balance,205.4); assert.equal(edited.body.profile.account_type,'broker');
+  const session = await f.request('/api/session',{user:'alice'}), accounts = await f.request('/api/accounts',{user:'alice'});
+  assert.equal(session.body.profile.id,first.id); assert.equal(session.body.accounts.length,2);
+  assert.deepEqual(accounts.body.accounts,session.body.accounts);
+  assert.deepEqual(accounts.body.accounts.map(row=>row.balance),[9990,205.4]);
+  assert.doesNotMatch(JSON.stringify(accounts.body),/owner_id|password_hash|mutation_token/);
+  assert.equal((await f.request('/api/accounts')).status,401);
+  assert.deepEqual((await f.request('/api/profiles')).body.profiles.map(row=>row.id),[first.id]);
+  assert.equal((await f.request('/api/profile?handle=alice-broker')).status,404);
+});
+
+test('explicit missing, empty, null or foreign account IDs never fall back across mutation routes', async t => {
+  const f=await fixture(t);const own=await f.profile('alice'),foreign=await f.profile('bob');
+  const created=await f.request('/api/trades',{user:'alice',payload:f.actual()});
+  const image=await f.upload('alice',created.body.trade.id);
+  const before=await f.request('/api/profile?handle=alice&month=2026-01',{user:'alice'});
+  for(const bad of [foreign.id,'missing','',null]) {
+    const common={profile_id:bad,revision:before.body.profile.revision};
+    const requests=[
+      ['/api/profile',{...common,display_name:'Wrong account'}],
+      ['/api/trades',{...f.actual(),...common}],
+      ['/api/trades/update',{...common,trade_id:created.body.trade.id,notes:'Must not save'}],
+      ['/api/trades/delete',{...common,trade_id:created.body.trade.id}],
+      ['/api/trades/bookmark',{...common,trade_id:created.body.trade.id,bookmarked:true}],
+      ['/api/images/delete',{...common,image_id:image.body.image.id}],
+      ['/api/images/update',{...common,image_id:image.body.image.id,caption:'Must not save'}],
+      ['/api/journal/reset',{...common,confirmation:'RESET'}],
+      ['/api/trades/import/preview',{...common,csv:'Date,PnL,Symbol,Side\n2026-01-11,1,EURUSD,long'}],
+      ['/api/trades/import',{...common,confirmation:'IMPORT',csv:'Date,PnL,Symbol,Side\n2026-01-11,1,EURUSD,long'}],
+      ['/api/cash-flows',{...common,type:'deposit',date:'2026-01-10',amount:10}],
+      ['/api/cash-flows/update',{...common,cash_flow_id:'not-owned',amount:10}],
+      ['/api/cash-flows/delete',{...common,cash_flow_id:'not-owned'}],
+    ];
+    for(const[path,payload]of requests) assert.equal((await f.request(path,{user:'alice',payload})).status,404,`${path}: ${bad}`);
+    const form=new FormData();form.set('profile_id',bad===null?'':bad);form.set('trade_id',created.body.trade.id);form.set('file',new File([PNG],'chart.png',{type:'image/png'}));
+    assert.equal((await f.request('/api/images',{user:'alice',form})).status,404);
+  }
+  assert.deepEqual((await f.request('/api/profile?handle=alice&month=2026-01',{user:'alice'})).body,before.body);
+  assert.equal(own.id,before.body.profile.id);assert.equal(f.BUCKET.puts,1);
+});
+
+test('same-owner account selection isolates cash flows, CSV import, images and reset with independent revisions', async t=>{
+  const f=await fixture(t),a=await f.profile('alice');
+  const b=(await f.request('/api/accounts',{user:'alice',payload:{display_name:'Backtest',handle:'alice-backtest',account_type:'backtest',starting_balance:1000,is_public:true}})).body.profile;
+  const original=await f.request('/api/trades',{user:'alice',payload:f.actual({profile_id:a.id,actual_pnl:20})});
+  const aImage=await f.upload('alice',original.body.trade.id,{profile_id:a.id});
+  let funded=await f.request('/api/cash-flows',{user:'alice',payload:{profile_id:b.id,revision:0,type:'deposit',amount:100,date:'2026-01-01',notes:'B_ONLY'}});
+  assert.equal(funded.status,201);assert.equal(funded.body.revision,1);
+  const csv='Date,Time,PnL,Symbol,Side\n2026-01-11,14:00,5.4,EURUSD,long';
+  const preview=await f.request('/api/trades/import/preview',{user:'alice',payload:{profile_id:b.id,csv}});
+  assert.equal(preview.body.importable_count,1);
+  const imported=await f.request('/api/trades/import',{user:'alice',payload:{profile_id:b.id,csv,confirmation:'IMPORT',revision:1}});
+  assert.equal(imported.status,201,JSON.stringify(imported.body));
+  let detail=(await f.request('/api/profile?handle=alice-backtest&month=2026-01',{user:'alice'})).body;
+  assert.equal(detail.profile.balance,1105.4);assert.equal(detail.cash_flows[0].notes,'B_ONLY');
+  const bImage=await f.upload('alice',detail.trades[0].id,{profile_id:b.id});assert.equal(bImage.status,201);
+  const wrong=await f.upload('alice',original.body.trade.id,{profile_id:b.id});assert.equal(wrong.status,404);
+  const exported=await f.request(`/api/cash-flows.csv?profile_id=${b.id}&month=2026-01`,{user:'alice'});
+  assert.match(exported.body,/B_ONLY/);
+  assert.doesNotMatch((await f.request(`/api/cash-flows.csv?profile_id=${a.id}`,{user:'alice'})).body,/B_ONLY/);
+  assert.equal((await f.request('/api/cash-flows.csv?profile_id=wrong',{user:'alice'})).status,404);
+  assert.equal((await f.request('/api/journal/reset',{user:'alice',payload:{profile_id:b.id,confirmation:'RESET',revision:2}})).status,409);
+  const reset=await f.request('/api/journal/reset',{user:'alice',payload:{profile_id:b.id,confirmation:'RESET',revision:3}});
+  assert.equal(reset.status,200);assert.equal(reset.body.profile.balance,1000);assert.equal(reset.body.deleted_cash_flows,1);assert.equal(reset.body.deleted_images,1);
+  const kept=(await f.request('/api/profile?handle=alice&month=2026-01',{user:'alice'})).body;
+  assert.equal(kept.profile.balance,10020);assert.equal(kept.profile.revision,2);assert.equal(kept.trades.length,1);
+  assert.equal((await f.image(aImage.body.image.id,'alice')).status,200);assert.equal((await f.image(bImage.body.image.id,'alice')).status,404);
+});
+
+test('account creation enforces global handles and an atomic ten-account owner limit',async t=>{
+  const f=await fixture(t);await f.profile('alice');await f.profile('bob');
+  for(let i=1;i<9;i++)assert.equal((await f.request('/api/accounts',{user:'alice',payload:{display_name:`Account ${i}`,handle:`alice-${i}`,starting_balance:100}})).status,201);
+  const results=await Promise.all([9,10].map(i=>f.request('/api/accounts',{user:'alice',payload:{display_name:`Account ${i}`,handle:`alice-${i}`,starting_balance:100}})));
+  assert.deepEqual(results.map(r=>r.status).sort(),[201,400]);
+  assert.equal((await f.request('/api/accounts',{user:'alice'})).body.accounts.length,10);
+  assert.equal((await f.request('/api/accounts',{user:'bob',payload:{display_name:'Duplicate',handle:'ALICE',starting_balance:100}})).status,409);
+  assert.equal((await f.request('/api/accounts',{user:'bob',payload:{display_name:'Wrong type',handle:'bob-invalid',account_type:'live',starting_balance:100}})).status,400);
+  assert.equal((await f.request('/api/accounts',{user:'bob',payload:{display_name:'No reassign',handle:'bob-extra',profile_id:'alice'}})).status,400);
+});
+
+test('private bookmark toggles use the selected journal revision and never change or export accounting',async t=>{
+  const f=await fixture(t);const a=await f.profile('alice');await f.profile('bob');
+  const added=await f.request('/api/trades',{user:'alice',payload:f.partial()});
+  const before=(await f.request('/api/profile?handle=alice&month=2026-01',{user:'alice'})).body;
+  const payload={profile_id:a.id,trade_id:added.body.trade.id,bookmarked:true,revision:1};
+  assert.equal((await f.request('/api/trades/bookmark',{user:'bob',payload})).status,404);
+  assert.equal((await f.request('/api/trades/bookmark',{user:'alice',payload:{...payload,bookmarked:'true'}})).status,400);
+  assert.equal((await f.request('/api/trades/bookmark',{user:'alice',payload:{...payload,revision:0}})).status,409);
+  const result=await f.request('/api/trades/bookmark',{user:'alice',payload});
+  assert.equal(result.status,200);assert.equal(result.body.trade.bookmarked,true);assert.equal(result.body.profile_id,a.id);
+  const after=(await f.request('/api/profile?handle=alice&month=2026-01',{user:'alice'})).body;
+  assert.deepEqual(after.summary,before.summary);assert.deepEqual(after.close_events,before.close_events);
+  assert.equal(after.trades[0].bookmarked,true);assert.equal(after.period_trades[0].bookmarked,true);
+  const publicRead=(await f.request('/api/profile?handle=alice&month=2026-01')).body;
+  assert.doesNotMatch(JSON.stringify(publicRead),/bookmarked/);
+  for(const user of [undefined,'alice'])assert.doesNotMatch((await f.request('/api/trades.csv?handle=alice&month=2026-01',{user})).body,/bookmarked/);
+  const cleared=await f.request('/api/trades/bookmark',{user:'alice',payload:{...payload,bookmarked:false,revision:2}});
+  assert.equal(cleared.body.trade.bookmarked,false);
+});
+
+test('recorded entry times preserve financial anchors, full duration and period analytics while rejecting invalid backdates',async t=>{
+  const f=await fixture(t);await f.profile('alice');
+  const input=f.partial({date:'2026-01-20',time:'12:00',opened_at:'2025-12-31T23:30',partial_closes:[
+    {date:'2026-01-01',time:'00:30',tp_hit:1,pnl:5.4},{date:'2026-02-01',time:'00:30',tp_hit:2,pnl:-1.4}]});
+  const added=await f.request('/api/trades',{user:'alice',payload:input});
+  assert.equal(added.status,201,JSON.stringify(added.body));
+  assert.equal(added.body.trade.entry_time,'2026-01-20T12:00:00');
+  assert.equal(added.body.trade.duration_minutes,44700);
+  const jan=(await f.request('/api/profile?handle=alice&month=2026-01',{user:'alice'})).body;
+  assert.equal(jan.period_trades[0].duration_minutes,44700);assert.equal(jan.analytics.behavioral.entry_coverage.known_count,1);
+  assert.equal(jan.analytics.behavioral.day_hours.length,168);
+  const before=JSON.stringify(jan.close_events);
+  for(const opened_at of ['2026-01-01T00:31','2026-02-30T00:00','2026-01-01T24:00','2026-01-01T00:00:00','',false]) {
+    const result=await f.request('/api/trades/update',{user:'alice',payload:{trade_id:added.body.trade.id,opened_at}});
+    assert.equal(result.status,400,JSON.stringify({opened_at,result:result.body}));
+  }
+  const cleared=await f.request('/api/trades/update',{user:'alice',payload:{trade_id:added.body.trade.id,opened_at:null}});
+  assert.equal(cleared.status,200);assert.equal(cleared.body.trade.duration_minutes,null);assert.equal(cleared.body.trade.opened_at,null);
+  assert.equal(JSON.stringify((await f.request('/api/profile?handle=alice&month=2026-01',{user:'alice'})).body.close_events),before);
+});
+
+test('image stages, captions and normalized annotations follow image visibility and account CAS',async t=>{
+  const f=await fixture(t);const a=await f.profile('alice');await f.profile('bob');
+  const b=(await f.request('/api/accounts',{user:'alice',payload:{display_name:'Other',handle:'alice-images',starting_balance:100}})).body.profile;
+  const added=await f.request('/api/trades',{user:'alice',payload:f.actual({profile_id:b.id})});
+  const upload=await f.upload('alice',added.body.trade.id,{profile_id:b.id});
+  assert.equal(upload.status,201);assert.equal(upload.body.image.stage,'other');assert.deepEqual(upload.body.image.annotations,[]);
+  const payload={profile_id:b.id,image_id:upload.body.image.id,stage:'before',caption:'Entry setup',annotations:[{x:0,y:1,text:'Support'}],revision:2};
+  assert.equal((await f.request('/api/images/update',{user:'bob',payload})).status,404);
+  assert.equal((await f.request('/api/images/update',{user:'alice',payload:{...payload,profile_id:a.id}})).status,404);
+  assert.equal((await f.request('/api/images/update',{user:'alice',payload:{...payload,revision:1}})).status,409);
+  for(const extra of [{stage:'invalid'},{caption:'x'.repeat(241)},{annotations:[{x:1.01,y:0,text:'Bad'}]},
+    {annotations:[{x:0,y:0,text:'x'.repeat(121)}]},{annotations:Array.from({length:21},()=>({x:0,y:0,text:'x'}))}])
+    assert.equal((await f.request('/api/images/update',{user:'alice',payload:{...payload,...extra}})).status,400);
+  const saved=await f.request('/api/images/update',{user:'alice',payload});
+  assert.equal(saved.status,200);assert.equal(saved.body.revision,3);assert.equal(saved.body.image.caption,'Entry setup');assert.deepEqual(saved.body.image.annotations,payload.annotations);
+  assert.equal((await f.image(upload.body.image.id)).status,404);
+  let view=(await f.request('/api/profile?handle=alice-images&month=2026-01',{user:'alice'})).body;
+  assert.deepEqual(view.trades[0].images[0],saved.body.image);assert.equal(view.profile.balance,105.4);
+  const madePublic=await f.request('/api/images/update',{user:'alice',payload:{...payload,stage:'tp',is_public:true,revision:3}});
+  assert.equal(madePublic.status,200);assert.equal((await f.image(upload.body.image.id)).status,404);
+  await f.request('/api/profile',{user:'alice',payload:{profile_id:b.id,is_public:true,revision:4}});
+  view=(await f.request('/api/profile?handle=alice-images&month=2026-01')).body;
+  assert.equal(view.trades[0].images[0].stage,'tp');assert.equal(view.trades[0].images[0].annotations[0].text,'Support');
+  assert.doesNotMatch(JSON.stringify(view),/object_key|annotations_json|profile_id|owner_id/);
+  assert.equal((await f.image(upload.body.image.id)).status,200);
+  // With no explicit account, image identity resolves its own owned account rather than the default.
+  assert.equal((await f.request('/api/images/delete',{user:'alice',payload:{image_id:upload.body.image.id}})).status,200);
+  assert.equal((await f.request('/api/accounts',{user:'alice'})).body.accounts.find(row=>row.id===a.id).revision,0);
+});
+
+test('append-only account migration preserves existing financial records and all metadata survives SQLite restart',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'genesis-accounts-')),path=join(directory,'journal.db');
+  let DB=new D1Database(path);const BUCKET=new TestBucket();
+  t.after(async()=>{DB.close();await rm(directory,{recursive:true,force:true});});
+  const index=migrationFiles.findIndex(name=>name.startsWith('0008_'));assert.ok(index>0);
+  for(const migration of migrations.slice(0,index))await DB.exec(migration);
+  const timestamp='2026-01-01T00:00:00Z';
+  await DB.prepare(`INSERT INTO profiles(id,owner_id,handle,display_name,starting_balance,created_at,updated_at)
+    VALUES('legacy-account','alice','legacy-account','Legacy account',1000,?,?)`).bind(timestamp,timestamp).run();
+  for(const [id,date,risk,actual,closes,outcome]of [
+    ['old-percent','2026-01-02',null,null,null,'win'],
+    ['old-cash','2026-01-03',25,null,null,'loss'],
+    ['old-partials','2026-01-04',null,3,JSON.stringify([{tp_hit:1,pnl:5},{tp_hit:0,pnl:-2}]),'win'],
+  ])await DB.prepare(`INSERT INTO trades(id,profile_id,date,time,symbol,side,planned_rr,risk_percent,outcome,
+    risk_amount_input,actual_pnl_input,partial_closes_json,created_at,updated_at)
+    VALUES(?,'legacy-account',?,'12:00','EURUSD','long',2,1,?,?,?,?,?,?)`)
+    .bind(id,date,outcome,risk,actual,closes,timestamp,timestamp).run();
+  await DB.prepare(`INSERT INTO cash_flows(id,profile_id,date,time,type,amount,created_at,updated_at)
+    VALUES('old-funding','legacy-account','2026-01-01','12:00','deposit',100,?,?)`).bind(timestamp,timestamp).run();
+  await DB.prepare(`INSERT INTO trade_images(id,profile_id,trade_id,name,content_type,byte_size,object_key,created_at)
+    VALUES('old-image','legacy-account','old-percent','chart.png','image/png',?,'private-key',?)`).bind(PNG.length,timestamp).run();
+  BUCKET.objects.set('private-key',PNG);
+  const oldProfile=await DB.prepare('SELECT * FROM profiles').first(),oldRows=(await DB.prepare('SELECT * FROM trades ORDER BY id').all()).results;
+  const oldFlows=(await DB.prepare('SELECT * FROM cash_flows').all()).results,oldLedger=replayTrades(oldProfile,oldRows,oldFlows);
+  for(const migration of migrations.slice(index))await DB.exec(migration);
+  const migratedProfile=await DB.prepare('SELECT * FROM profiles').first(),migratedRows=(await DB.prepare('SELECT * FROM trades ORDER BY id').all()).results;
+  assert.equal(migratedProfile.account_type,'demo');
+  assert.deepEqual(migratedRows.map(row=>Object.fromEntries(Object.keys(oldRows[0]).map(key=>[key,row[key]]))),oldRows);
+  assert.ok(migratedRows.every(row=>row.opened_at===null&&row.bookmarked===0));
+  assert.deepEqual(replayTrades(migratedProfile,migratedRows,oldFlows).summary,oldLedger.summary);
+  const cookie=await testSession(DB,'alice');
+  async function request(path,payload){
+    const response=await handleApi(new Request(ORIGIN+path,{method:payload===undefined?'GET':'POST',headers:{cookie,origin:ORIGIN,'content-type':'application/json'},
+      body:payload===undefined?undefined:JSON.stringify(payload)}),{DB,BUCKET});
+    const body=await response.json();assert.ok(response.ok,JSON.stringify(body));return body;
+  }
+  await request('/api/accounts',{display_name:'Second account',handle:'second-journal',account_type:'backtest',starting_balance:100});
+  await request('/api/trades/update',{profile_id:'legacy-account',trade_id:'old-percent',opened_at:'2026-01-02T11:00',bookmarked:true,revision:0});
+  await request('/api/images/update',{profile_id:'legacy-account',image_id:'old-image',stage:'after',caption:'Persisted caption',annotations:[{x:.25,y:.75,text:'TP'}],revision:1});
+  DB.close();DB=new D1Database(path);
+  const restored=await request('/api/profile?handle=legacy-account&month=2026-01');
+  assert.equal(restored.profile.balance,oldLedger.final_balance);assert.equal(restored.profile.revision,2);
+  const entry=restored.trades.find(row=>row.id==='old-percent');assert.equal(entry.bookmarked,true);assert.equal(entry.duration_minutes,60);
+  assert.equal(entry.images[0].caption,'Persisted caption');assert.deepEqual(entry.images[0].annotations,[{x:.25,y:.75,text:'TP'}]);
+  assert.equal((await request('/api/session')).accounts.length,2);
 });

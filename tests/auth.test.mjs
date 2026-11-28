@@ -212,7 +212,7 @@ test('existing credentials linked to legacy owner IDs preserve journals through 
 
 test('platform headers alone never authorize profiles, trades, or image mutations', async t => {
   const f = await fixture(t); const spoofed = f.client({platform: 'sites-user-alice'});
-  assert.deepEqual((await spoofed.request('/api/session')).body, {user: null, profile: null});
+  assert.deepEqual((await spoofed.request('/api/session')).body, {user: null, profile: null, accounts: []});
   assert.equal((await spoofed.request('/api/profile', f.profile)).status, 401);
   assert.equal((await spoofed.request('/api/trades', f.trade)).status, 401);
   assert.equal((await spoofed.request('/api/trades/update', {trade_id: 'foreign', notes: 'changed'})).status, 401);

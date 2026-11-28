@@ -17,6 +17,17 @@ test('demo contract upgrade preserves every seeded financial row and fixed publi
   assert.equal(detail.is_owner, false); assert.equal(detail.profile.id, 'demo');
 });
 
+test('explicit synthetic demo entries populate entry and duration comparisons without changing monthly money', () => {
+  const detail = getDemoDetail('2026-11'), behavioral = detail.analytics.behavioral;
+  assert.equal(behavioral.entry_coverage.known_count, detail.period_trades.length);
+  assert.equal(behavioral.duration_coverage.known_count, detail.summary.total_trades);
+  assert.equal(total(behavioral.weekdays.map(row => row.net_profit)), detail.summary.net_profit);
+  assert.equal(total(behavioral.hours.map(row => row.net_profit)), detail.summary.net_profit);
+  assert.equal(total(behavioral.durations.map(row => row.net_profit)), detail.summary.net_profit);
+  assert.ok(behavioral.durations.filter(row => row.trade_count > 0).length >= 5);
+  assert.ok(detail.trades.every(trade => trade.opened_at && !Object.hasOwn(trade, 'bookmarked')));
+});
+
 test('public sample supplies current period, events, performance and empty funding/open-position fields', () => {
   const detail = getDemoDetail('2026-11');
   for (const field of ['trades','period_trades','close_events','cash_events','performance_equity','open_trades','cash_flows']) assert.ok(Array.isArray(detail[field]), field);

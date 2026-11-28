@@ -1,5 +1,6 @@
 import {replayTrades, moneyCents, MAX_CASH_RISK} from './domain.js';
 import {isAllowedOrigin} from './origin.js';
+import {ownedAccount} from './account-scope.js';
 
 const ROUTES = new Set(['/api/cash-flows', '/api/cash-flows/update', '/api/cash-flows/delete', '/api/cash-flows.csv']);
 const NUMERIC = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
@@ -77,7 +78,14 @@ export async function handleCashFlows(request, env, identity, suppliedPayload) {
     if (typeof userId !== 'string' || !userId) throw new FlowError(401, 'Sign in to manage your deposits and withdrawals');
     if (!env.DB) throw new FlowError(503, 'The saved journal database is not configured');
     const db = env.DB;
-    const profile = await first(db, 'SELECT * FROM profiles WHERE owner_id = ?', userId);
+    let payload;
+    if (request.method === 'POST') {
+      if (!isAllowedOrigin(request,env)) throw new FlowError(403, 'Submit changes from this site');
+      payload = suppliedPayload === undefined ? await readPayload(request) : suppliedPayload;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new FlowError(400, 'Cash-flow data must be an object');
+    }
+    const scope = request.method === 'GET' ? (url.searchParams.has('profile_id') ? {profile_id:url.searchParams.get('profile_id')} : {}) : payload;
+    const profile = await ownedAccount(db,userId,scope);
     if (!profile) throw new FlowError(400, 'Create your profile before recording a cash flow');
     if (request.method === 'GET') {
       if (url.pathname !== '/api/cash-flows.csv') throw new FlowError(405, 'Use POST to record cash flows');
@@ -101,8 +109,6 @@ export async function handleCashFlows(request, env, identity, suppliedPayload) {
     }
     if (request.method !== 'POST' || url.pathname === '/api/cash-flows.csv') throw new FlowError(405, 'Method not allowed');
     if (!isAllowedOrigin(request,env)) throw new FlowError(403, 'Submit changes from this site');
-    const payload = suppliedPayload === undefined ? await readPayload(request) : suppliedPayload;
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new FlowError(400, 'Cash-flow data must be an object');
     const expected = number(payload.revision, 'The current journal revision', 0, Number.MAX_SAFE_INTEGER);
     if (!Number.isInteger(expected)) throw new FlowError(400, 'Revision must be a whole number');
     if (profile.revision !== expected) throw new FlowError(409, 'This journal changed. Refresh before saving the cash flow');
@@ -138,7 +144,7 @@ export async function handleCashFlows(request, env, identity, suppliedPayload) {
     const event = replay.cash_events.find(item => item.kind === 'cash_flow' && item.cash_flow_id === row.id);
     return json({cash_flow:visibleFlow(row,event),revision:expected+1,month:row.date.slice(0,7)},operation === 'add' ? 201 : 200);
   } catch (error) {
-    if (error instanceof FlowError) return json({error:error.message},error.status);
+    if (error instanceof FlowError || error.status === 404) return json({error:error.message},error.status);
     console.error('Cash-flow API failure',error.message);
     return json({error:'The cash flow could not be loaded or saved. Please try again.'},500);
   }

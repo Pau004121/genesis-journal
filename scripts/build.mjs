@@ -1,6 +1,6 @@
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { build } from 'esbuild';
-const files = ['index.html','styles.css','app.js'];
+const files = ['index.html','styles.css','app.js','vendor/jspdf.umd.min.js','vendor/jspdf.LICENSE.txt'];
 const assets={};
 for(const file of files) assets['/'+file]=await readFile(new URL('../public/'+file,import.meta.url),'utf8');
 const clientBuild=await build({entryPoints:['public/app.js'],bundle:true,write:false,format:'iife',platform:'browser',target:'es2022',minify:false,legalComments:'none'});
