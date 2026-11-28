@@ -99,8 +99,12 @@ function validateTrade(payload, profile, current) {
   }
   if (!['long', 'short'].includes(values.side)) throw new ApiError(400, 'Side must be long or short');
   if (!['win', 'loss', 'breakeven'].includes(values.outcome)) throw new ApiError(400, 'Choose win, loss, or breakeven');
+  const session = values.session === undefined ? 'unspecified' : values.session;
+  if (!['asia', 'london', 'new_york', 'overlap', 'other', 'unspecified'].includes(session)) {
+    throw new ApiError(400, 'Session must be asia, london, new_york, overlap, other, or unspecified');
+  }
   return {
-    date: day(values.date), time: clock, symbol, side: values.side,
+    date: day(values.date), time: clock, session, symbol, side: values.side,
     planned_rr: number(values.planned_rr, 'Planned R:R', 0.01, 100),
     risk_percent: number(values.risk_percent === undefined ? profile.risk_percent : values.risk_percent, 'Risk percent', 0.01, 10),
     outcome: values.outcome, notes: text(values.notes === undefined ? '' : values.notes, 'Notes', 2000),
@@ -405,15 +409,15 @@ async function changeTrade(db, userId, payload, operation, bucket) {
     let change;
     if (operation === 'add') {
       change = statement(db, `INSERT INTO trades
-        (id, profile_id, date, time, symbol, side, planned_rr, risk_percent, outcome, notes, created_at, updated_at)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
-      trade.id, profile.id, trade.date, trade.time, trade.symbol, trade.side, trade.planned_rr,
+        (id, profile_id, date, time, session, symbol, side, planned_rr, risk_percent, outcome, notes, created_at, updated_at)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+      trade.id, profile.id, trade.date, trade.time, trade.session, trade.symbol, trade.side, trade.planned_rr,
       trade.risk_percent, trade.outcome, trade.notes, trade.created_at, trade.updated_at);
     } else if (operation === 'update') {
-      change = statement(db, `UPDATE trades SET date = ?, time = ?, symbol = ?, side = ?, planned_rr = ?,
+      change = statement(db, `UPDATE trades SET date = ?, time = ?, session = ?, symbol = ?, side = ?, planned_rr = ?,
         risk_percent = ?, outcome = ?, notes = ?, updated_at = ?
         WHERE id = ? AND profile_id = ? AND changes() = 1`,
-      trade.date, trade.time, trade.symbol, trade.side, trade.planned_rr, trade.risk_percent,
+      trade.date, trade.time, trade.session, trade.symbol, trade.side, trade.planned_rr, trade.risk_percent,
       trade.outcome, trade.notes, stamp, trade.id, profile.id);
     } else {
       change = statement(db, 'DELETE FROM trades WHERE id = ? AND profile_id = ? AND changes() = 1', trade.id, profile.id);
@@ -479,7 +483,7 @@ export async function handleApi(request, env) {
         const selectedMonth = month(url.searchParams.get('month'));
         const result = await detail(db, profile, selectedMonth, isOwner);
         if (url.pathname === '/api/profile') return json(result);
-        const fields = ['id', 'symbol', 'side', 'entry_time', 'exit_time', 'risk_percent', 'risk_amount',
+        const fields = ['id', 'symbol', 'side', 'entry_time', 'exit_time', 'session', 'risk_percent', 'risk_amount',
           'planned_rr', 'outcome', 'pnl', 'r_multiple', 'balance_before', 'balance_after', 'entry_price',
           'exit_price', 'stop_loss', 'take_profit', 'quantity', ...(isOwner ? ['notes'] : [])];
         const trades = result.trades.filter(trade => trade.exit_time.startsWith(selectedMonth));

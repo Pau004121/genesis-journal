@@ -29,13 +29,15 @@ Monthly results use exit date, with their curve beginning at the month's opening
 - `GET /api/profile?handle=slug&month=YYYY-MM`: `{profile, summary, lifetime_summary, trades, daily, equity, months, selected_month, is_owner}`.
 - `GET /api/trades.csv?handle=slug&month=YYYY-MM`: selected-month CSV, with notes only for the owner.
 - `POST /api/profile`: creates or updates `{display_name, handle, bio, starting_balance, risk_percent, is_public}`. Returns `{profile, revision}`.
-- `POST /api/trades`: adds `{date, time, symbol, side, planned_rr, risk_percent, outcome, notes}`. Returns `{profile, trade, month, revision}`.
+- `POST /api/trades`: adds `{date, time, session, symbol, side, planned_rr, risk_percent, outcome, notes}`. Returns `{profile, trade, month, revision}`.
 - `POST /api/trades/update`: accepts `trade_id` and changed fields; omitted fields are preserved.
 - `POST /api/trades/delete`: accepts `trade_id`; returns the removed trade and updated profile.
 
 All mutation bodies may include `revision`. A stale revision returns 409 with a refresh instruction. Without one, safe independent changes retry against the newest profile revision.
 
 Profile starting balance is $100–$100,000,000; risk is 0.01%–10%; planned R:R is 0.01–100. Names are limited to 60 characters, bios to 500, tickers to 20, and notes to 2,000. Handles contain 3–30 lowercase letters, numbers, or hyphens. Dates must be valid and no later than 2100-12-31. Each journal supports up to 5,000 entries.
+
+Each trade retains its chosen date, time, and session. Session values are `asia`, `london`, `new_york`, `overlap`, `other`, or `unspecified`; an omitted value defaults to `unspecified`, and partial edits preserve the saved value. Sessions are journal labels and do not alter risk, P&L, or replay order. CSV includes session immediately after entry/exit timestamps. Append-only migration `0002_trade_sessions.sql` adds a constant default for existing trades without modifying earlier migrations or financial inputs.
 
 ## Trade image attachments
 

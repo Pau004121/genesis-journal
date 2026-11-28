@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { D1Database } from '../scripts/sqlite-d1.mjs';
 import { handleApi } from '../worker/api.js';
 
 const ORIGIN = 'https://journal.example';
-const migration = await readFile(new URL('../drizzle/0000_initial.sql', import.meta.url), 'utf8');
-const imageMigration = await readFile(new URL('../drizzle/0001_trade_images.sql', import.meta.url), 'utf8');
+const migrationFiles = (await readdir(new URL('../drizzle/', import.meta.url))).filter(name => name.endsWith('.sql')).sort();
+const migrations = await Promise.all(migrationFiles.map(name => readFile(new URL(`../drizzle/${name}`, import.meta.url), 'utf8')));
 const PNG = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64'));
 
 class TestBucket {
@@ -26,8 +28,7 @@ class TestBucket {
 
 async function fixture(t) {
   const DB = new D1Database(':memory:');
-  await DB.exec(migration);
-  await DB.exec(imageMigration);
+  for (const migration of migrations) await DB.exec(migration);
   const BUCKET = new TestBucket();
   t.after(() => DB.close());
   async function request(path, {user, payload, method, headers = {}, rawBody, form} = {}) {
@@ -296,6 +297,76 @@ test('tiny win is rejected without saving and decimal money is rounded half-up',
   assert.equal(rounded.status, 201);
   assert.equal(rounded.body.trade.risk_amount, 0.29);
   assert.equal(rounded.body.trade.pnl, 0.15);
+});
+
+test('chosen session, date, and time persist after reopening storage and partial edits preserve accounting', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'genesis-session-'));
+  const databasePath = join(directory, 'journal.db');
+  let DB = new D1Database(databasePath);
+  t.after(async () => { DB.close(); await rm(directory, {recursive: true, force: true}); });
+  for (const migration of migrations) await DB.exec(migration);
+  const request = async (path, payload) => {
+    const response = await handleApi(new Request(ORIGIN + path, {
+      method: payload === undefined ? 'GET' : 'POST',
+      headers: {'oai-authenticated-user-id': 'alice', origin: ORIGIN, 'content-type': 'application/json'},
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+    }), {DB});
+    return {status: response.status, body: await response.json()};
+  };
+  assert.equal((await request('/api/profile', {display_name: 'Alice', handle: 'alice', starting_balance: 10000, risk_percent: 2})).status, 201);
+  const added = await request('/api/trades', {date: '2026-06-17', time: '09:45', session: 'london',
+    symbol: 'GBPUSD', side: 'long', planned_rr: 1.5, outcome: 'win'});
+  assert.equal(added.status, 201, JSON.stringify(added.body));
+  assert.equal(added.body.trade.session, 'london');
+  assert.equal(added.body.trade.exit_time, '2026-06-17T09:45:00');
+  assert.equal(added.body.trade.risk_amount, 200);
+  assert.equal(added.body.trade.pnl, 300);
+  DB.close();
+  DB = new D1Database(databasePath);
+  const restored = await request('/api/profile?handle=alice&month=2026-06');
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.trades[0].session, 'london');
+  assert.equal(restored.body.trades[0].exit_time, '2026-06-17T09:45:00');
+  assert.equal(restored.body.profile.balance, 10300);
+  const edited = await request('/api/trades/update', {trade_id: added.body.trade.id, notes: 'Added detail'});
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.equal(edited.body.trade.session, 'london');
+  assert.equal(edited.body.trade.risk_amount, added.body.trade.risk_amount);
+  assert.equal(edited.body.trade.pnl, added.body.trade.pnl);
+  assert.equal(edited.body.profile.balance, restored.body.profile.balance);
+  const invalid = await request('/api/trades/update', {trade_id: added.body.trade.id, session: 'tokyo'});
+  assert.equal(invalid.status, 400);
+  const after = await request('/api/profile?handle=alice&month=2026-06');
+  assert.equal(after.body.trades[0].session, 'london');
+  assert.equal(after.body.summary.net_profit, 300);
+});
+
+test('session migration preserves existing trades and defaults legacy and omitted sessions to unspecified', async t => {
+  const DB = new D1Database(':memory:');
+  t.after(() => DB.close());
+  for (const migration of migrations.slice(0, 2)) await DB.exec(migration);
+  const stamp = '2026-01-01T00:00:00Z';
+  await DB.prepare(`INSERT INTO profiles (id,owner_id,handle,display_name,starting_balance,risk_percent,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?)`).bind('legacy-profile', 'alice', 'alice', 'Alice', 10000, 1, stamp, stamp).run();
+  await DB.prepare(`INSERT INTO trades (id,profile_id,date,time,symbol,side,planned_rr,risk_percent,outcome,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).bind('legacy-trade', 'legacy-profile', '2026-01-10', '12:00', 'EURUSD', 'long', 2, 1, 'win', stamp, stamp).run();
+  const getDetail = () => handleApi(new Request(`${ORIGIN}/api/profile?handle=alice&month=2026-01`, {headers: {'oai-authenticated-user-id': 'alice'}}), {DB});
+  const before = await (await getDetail()).json();
+  for (const migration of migrations.slice(2)) await DB.exec(migration);
+  const after = await (await getDetail()).json();
+  assert.equal(after.trades[0].session, 'unspecified');
+  assert.deepEqual(after.summary, before.summary);
+  assert.equal(after.profile.balance, before.profile.balance);
+  assert.equal(after.trades[0].risk_amount, before.trades[0].risk_amount);
+  assert.equal(after.trades[0].pnl, before.trades[0].pnl);
+  const csv = await handleApi(new Request(`${ORIGIN}/api/trades.csv?handle=alice&month=2026-01`), {DB});
+  assert.match(await csv.text(), /entry_time,exit_time,session,risk_percent/);
+  const omitted = await handleApi(new Request(`${ORIGIN}/api/trades`, {method: 'POST',
+    headers: {'oai-authenticated-user-id': 'alice', origin: ORIGIN, 'content-type': 'application/json'},
+    body: JSON.stringify({date: '2026-02-01', symbol: 'EURUSD', side: 'short', planned_rr: 2, outcome: 'loss'}),
+  }), {DB});
+  assert.equal(omitted.status, 201);
+  assert.equal((await omitted.json()).trade.session, 'unspecified');
 });
 
 test('trade images default to private; public access requires both image and profile visibility', async t => {

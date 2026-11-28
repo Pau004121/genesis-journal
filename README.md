@@ -8,11 +8,17 @@ A shared HTML trading journal with a dark green dashboard, monthly calendar, ris
 
 1. Open the live site and choose **Sign in to save**. Authentication uses ChatGPT sign-in through the hosting platform.
 2. Create a profile, choose a starting balance, and set a default risk percentage. Choose whether your profile should be public.
-3. Add a trade with its date, time, instrument, direction, risk percentage, planned risk/reward, and win/loss/breakeven result.
+3. Add a trade with its date, time, trading session, instrument, direction, risk percentage, planned risk/reward, and win/loss/breakeven result.
 4. Optionally attach up to four PNG, JPEG, or WebP screenshots, up to 5 MB each. Images are private unless you select **Show new images on my public profile**. Notes always remain private.
 5. Explore your calendar, R-multiples, win rate, profit factor, drawdown, and detailed trade ledger. Community profiles are read-only to everyone except their owner.
 
 Trades and images are saved to a hosted database and private object storage. They are available on another device after signing in. Browser storage holds only display preferences. Existing local Python data is not published or imported automatically.
+
+## Date, time, and trading sessions
+
+The header shows your current local date, 24-hour time, and an indicative FX session clock. City time zones handle daylight saving automatically. Session windows follow Tokyo 09:00–18:00 and London/New York 08:00–17:00 local weekdays, with the FX week gated at 17:00 New York on Friday/Sunday. These are conventional session windows, not a broker or holiday calendar; see the [OANDA session reference](https://www.oanda.com/us-en/skills-and-insights/education/trading-asset-classes/forex/when-is-the-best-time-for-forex-trading/).
+
+For each journal entry, choose Asia, London, New York, overlap, Other, or Not set. The trade date and time remain exactly as entered; sessions are your selected labels. The journal displays the full date, time, and session and can filter by session. Existing entries remain Not set until edited. CSV exports include the saved session.
 
 ## Balance and risk
 

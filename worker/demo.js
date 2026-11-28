@@ -35,6 +35,7 @@ function sampleInputs() {
           id: `DEMO-${String(sequence++).padStart(4, '0')}`,
           date: date.toISOString().slice(0, 10), time: `${String(7 + index * 4).padStart(2, '0')}:${String(Math.floor(random() * 60)).padStart(2, '0')}`,
           symbol: symbols[Math.floor(random() * symbols.length)], side: random() < 0.5 ? 'long' : 'short',
+          session: ['asia','london','overlap'][index % 3],
           planned_rr: rewards[Math.floor(random() * rewards.length)], risk_percent: 0.4,
           outcome: roll < winProbability ? 'win' : roll > 0.975 ? 'breakeven' : 'loss',
           source: 'demo', strategy: 'Illustrative journal', commission_paid: 0,
